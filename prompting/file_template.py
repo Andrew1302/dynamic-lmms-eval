@@ -104,16 +104,18 @@ class FileTemplate(PromptTemplate):
             # worked solution ends in that task's answer, not the document's.
             turns.append(Turn("user", self._render(ex.question, self.answer_spec(ex.task)), images=(ex.image,)))
             turns.append(Turn("assistant", ex.worked_solution))
-        turns.append(Turn("user", self._render(doc["prompt"], spec), images=(DOC_IMAGE,)))
+        # question_turn words the real question differently from the exemplars,
+        # e.g. a text-only question after exemplars that each carry a picture.
+        turns.append(Turn("user", self._render(doc["prompt"], spec, self._spec.get("question_turn")), images=(DOC_IMAGE,)))
         return turns
 
     # --- rendering ---------------------------------------------------------
-    def _render(self, question: str, spec: AnswerSpec) -> str:
+    def _render(self, question: str, spec: AnswerSpec, turn: str | None = None) -> str:
         if self._spec.get("strip_answer_cue"):
             # "A:" reads as "answer now" and is what models echo back as
             # "A: Yes", which the scorer then has to undo.
             question = question.removesuffix("A:").rstrip()
-        return self._spec["user_turn"].format(question=question, instruction=spec.instruction())
+        return (turn or self._spec["user_turn"]).format(question=question, instruction=spec.instruction())
 
 
 @functools.lru_cache(maxsize=None)

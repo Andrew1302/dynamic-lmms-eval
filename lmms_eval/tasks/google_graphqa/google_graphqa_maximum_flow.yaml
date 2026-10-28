@@ -1,3 +1,4 @@
 task: "google_graphqa_maximum_flow"
 dataset_name: maximum_flow
 include: _default_template_yaml
+process_docs: !function utils.process_docs_maximum_flow

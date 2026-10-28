@@ -7,8 +7,10 @@ doc_to_visual: !function utils.google_graphqa_doc_to_visual
 doc_to_text: !function utils.google_graphqa_doc_to_text
 doc_to_target: "answer"
 
+# The prompt template's budget replaces these: prompting/plan.py passes it as
+# --gen_kwargs, which lmms-eval merges over the task's generation_kwargs.
 generation_kwargs:
-  max_new_tokens: 256
+  max_new_tokens: 64
   temperature: 0
   top_p: 1.0
   num_beams: 1
@@ -20,13 +22,8 @@ reasoning_tags: [["<think>", "</think>"]]
 process_results: !function utils.google_graphqa_process_results
 metric_list:
   - metric: accuracy
-    aggregation: !function utils.google_graphqa_aggregate_results
+    aggregation: mean
     higher_is_better: true
 
-lmms_eval_specific_kwargs:
-  default:
-    pre_prompt: ""
-    post_prompt: "\nAnswer concisely with a single word, number, or comma-separated list."
-
 metadata:
-  - version: 0.0
+  - version: 1.0

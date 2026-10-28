@@ -1,3 +1,4 @@
 task: "google_graphqa_shortest_path"
 dataset_name: shortest_path
 include: _default_template_yaml
+process_docs: !function utils.process_docs_shortest_path

@@ -1,3 +1,4 @@
 task: "google_graphqa_node_classification"
 dataset_name: node_classification
 include: _default_template_yaml
+process_docs: !function utils.process_docs_node_classification

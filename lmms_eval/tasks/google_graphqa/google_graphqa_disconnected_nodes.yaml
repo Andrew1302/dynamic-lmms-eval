@@ -1,3 +1,4 @@
 task: "google_graphqa_disconnected_nodes"
 dataset_name: disconnected_nodes
 include: _default_template_yaml
+process_docs: !function utils.process_docs_disconnected_nodes

@@ -135,13 +135,100 @@ def _strip_cue(raw: str) -> str:
     return _ANSWER_PREFIX_RE.sub("", (raw or "").strip())
 
 
+# An explicit statement ("Final answer: 0, 3") beats the last line: a chain of
+# thought may add a justification line after it, full of node ids.
+_ANSWER_STMT_RE = re.compile(r"^.*\b(?:final answer|answer)\b[^:\n]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_MARKUP_RE = re.compile(r"\\boxed\{([^}]*)\}|[*`$]")
+
+
+def _answer_line(raw: str) -> str:
+    """The text holding the model's standing answer, with markup removed."""
+    text = _MARKUP_RE.sub(lambda m: m.group(1) or "", (raw or "").strip())
+    stmts = [m.group(1).strip() for m in _ANSWER_STMT_RE.finditer(text) if m.group(1).strip()]
+    if stmts:
+        return stmts[-1]
+    lines = [ln.strip() for ln in _strip_cue(text).splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+@dataclasses.dataclass(frozen=True)
+class IntegerOrNoPathAnswer(AnswerSpec):
+    """A path length, or "no path" when the endpoints are disconnected.
+
+    The "no path" check comes first: its sentence names both endpoints, whose
+    ids would otherwise parse as a length.
+    """
+
+    instruction_text: str = "Answer with a single integer, or 'no path' if the nodes are not connected."
+    prefer_last: bool = False
+
+    def parse(self, raw: str) -> str:
+        line = _answer_line(raw) if self.prefer_last else _strip_cue(raw)
+        if re.search(r"\bno path\b", line, re.IGNORECASE):
+            return "no path"
+        return IntegerAnswer(prefer_last=self.prefer_last).parse(line)
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeSetAnswer(AnswerSpec):
+    """An order-insensitive set of node ids; "No nodes." / "none" is the empty set."""
+
+    instruction_text: str = "Answer with a comma-separated list of node ids, or 'none' if there are none."
+    prefer_last: bool = False
+
+    def parse(self, raw: str) -> str:
+        line = _answer_line(raw) if self.prefer_last else _strip_cue(raw)
+        if re.search(r"\b(?:no nodes|none)\b", line, re.IGNORECASE):
+            return "none"
+        # "The nodes connected to 14 are: 0, 2" -- the query node precedes the colon.
+        ids = re.findall(r"\d+", line.rsplit(":", 1)[-1])
+        return ",".join(sorted(set(ids), key=int)) if ids else line.lower()
+
+
+@dataclasses.dataclass(frozen=True)
+class LabelAnswer(AnswerSpec):
+    """One of the labels the question offers ("Does node 8 like golf or soccer?").
+
+    The options are per document, so the task adapter binds them with
+    dataclasses.replace before parsing.
+    """
+
+    instruction_text: str = "Answer with only the label."
+    prefer_last: bool = False
+    options: tuple[str, ...] = ()
+
+    def parse(self, raw: str) -> str:
+        if not self.options:
+            raise ValueError("LabelAnswer.parse needs the document's options bound first")
+        pattern = re.compile(rf"\b({'|'.join(map(re.escape, self.options))})\b", re.IGNORECASE)
+        # A chain of thought names both labels while weighing them, so a reply
+        # whose answer line names neither ("unknown") must not be rescued from it.
+        text = _answer_line(raw) if self.prefer_last else _strip_cue(raw)
+        found = pattern.findall(text)
+        if found:
+            return (found[-1] if self.prefer_last else found[0]).lower()
+        return text.lower()
+
+
 # The benchmark's task set is closed: dynamic-dataset registers exactly these
-# three (src/benchmark/tasks/__init__.py).
+# three (src/benchmark/tasks/__init__.py). GraphQA's are added below.
 _DEFAULTS: dict[str, AnswerSpec] = {
     "coloring": IntegerAnswer(),
     "shortest_path": IntegerAnswer(prefer_last=True),
     "directed_connectivity": YesNoAnswer(),
 }
+
+# baharef/GraphQA, one entry per config. Namespaced: "shortest_path" already
+# names the weighted benchmark task above, and the two are answered differently.
+GRAPHQA_ANSWERS: dict[str, AnswerSpec] = {
+    **{f"graphqa/{c}": YesNoAnswer() for c in ("cycle_check", "edge_existence", "reachability")},
+    **{f"graphqa/{c}": IntegerAnswer() for c in ("node_count", "edge_count", "node_degree", "triangle_counting", "maximum_flow")},
+    "graphqa/shortest_path": IntegerOrNoPathAnswer(),
+    "graphqa/connected_nodes": NodeSetAnswer(),
+    "graphqa/disconnected_nodes": NodeSetAnswer(),
+    "graphqa/node_classification": LabelAnswer(),
+}
+_DEFAULTS.update(GRAPHQA_ANSWERS)
 
 
 def default_answer_spec(task: str) -> AnswerSpec:
@@ -157,6 +244,9 @@ COT_TAIL = "When you have finished reasoning, state your final answer on the las
 _COT_TAIL_BY_KIND = {
     IntegerAnswer: f"{COT_TAIL} as a single integer.",
     YesNoAnswer: f"{COT_TAIL} as only 'Yes' or 'No'.",
+    IntegerOrNoPathAnswer: f"{COT_TAIL} as a single integer, or as 'no path' if the nodes are not connected.",
+    NodeSetAnswer: f"{COT_TAIL} as a comma-separated list of node ids, or as 'none' if there are none.",
+    LabelAnswer: f"{COT_TAIL} as only the label.",
 }
 
 

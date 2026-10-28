@@ -1,3 +1,4 @@
 task: "google_graphqa_edge_existence"
 dataset_name: edge_existence
 include: _default_template_yaml
+process_docs: !function utils.process_docs_edge_existence

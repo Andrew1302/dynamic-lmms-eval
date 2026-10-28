@@ -1,124 +1,90 @@
-"""Google GraphQA task utilities for lmms-eval.
+"""Google GraphQA task hooks for lmms-eval.
 
-Text-only benchmark: baharef/GraphQA on HuggingFace.
-Each document has a graph described in natural language, a question, and an answer.
+Text-only benchmark: baharef/GraphQA on HuggingFace, used here only as a source
+of graphs and questions. How a question is asked and how the answer is read back
+live in the top-level ``prompting`` package, selected by ``PROMPT_ID`` exactly as
+for dynamic_graph_benchmark: the template wraps the stored question, the model
+ends its reply with the answer, and the template's answer spec reads both the
+reply and the gold answer.
 
-Supported configs (dataset_name):
-    connected_nodes, cycle_check, disconnected_nodes, edge_count, edge_existence,
-    maximum_flow, node_classification, node_count, node_degree, reachability,
-    shortest_path, triangle_counting
-
-Answer normalization is inferred from the ground-truth answer format:
-  - Yes / No answers     → lowercase first word
-  - Comma-separated list → strip items, sort numerically, rejoin
-  - Plain number         → strip whitespace and trailing punctuation
+Each row becomes a prompting document ``{task: "graphqa/<config>", prompt,
+variant: "text"}``. The config name is not a dataset column, so each task YAML
+tags its rows through its own ``process_docs`` below.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import os
 import re
+import sys
+from pathlib import Path
 
-from loguru import logger as eval_logger
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
+from prompting import render  # noqa: E402
+from prompting.answers import LabelAnswer  # noqa: E402
+from prompting.registry import active_template  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Answer normalisation helpers
-# ---------------------------------------------------------------------------
-
-def _clean(text: str) -> str:
-    """Strip whitespace and trailing period/comma from a string."""
-    return text.strip().rstrip(".,")
-
-
-def _is_yesno(answer: str) -> bool:
-    first = _clean(answer).split()[0].lower() if _clean(answer) else ""
-    return first in {"yes", "no"}
+_LABEL_OPTIONS = re.compile(r"like (\w+) or (\w+)\?")
 
 
-def _is_list(answer: str) -> bool:
-    return "," in _clean(answer)
+def _tagger(config: str):
+    def process_docs(dataset):
+        # GRAPHQA_START resumes a split past rows already run; row_index keeps the
+        # original position, since doc_id restarts at 0 for the slice.
+        start = int(os.environ.get("GRAPHQA_START", "0"))
+        rows = dataset.select(range(start, len(dataset)))
+        return rows.map(lambda _, i: {"graphqa_config": config, "row_index": start + i}, with_indices=True)
+
+    return process_docs
 
 
-def _normalize_answer(raw: str) -> str:
-    cleaned = _clean(raw)
-    if _is_yesno(cleaned):
-        return cleaned.split()[0].lower()
-    if _is_list(cleaned):
-        items = [item.strip() for item in cleaned.split(",") if item.strip()]
-        try:
-            items = sorted(items, key=lambda x: int(x))
-        except ValueError:
-            items = sorted(items)
-        return ", ".join(items)
-    # numeric — extract first integer/float found
-    match = re.search(r"-?\d+(?:\.\d+)?", cleaned)
-    return match.group(0) if match else cleaned.lower()
+process_docs_connected_nodes = _tagger("connected_nodes")
+process_docs_cycle_check = _tagger("cycle_check")
+process_docs_disconnected_nodes = _tagger("disconnected_nodes")
+process_docs_edge_count = _tagger("edge_count")
+process_docs_edge_existence = _tagger("edge_existence")
+process_docs_maximum_flow = _tagger("maximum_flow")
+process_docs_node_classification = _tagger("node_classification")
+process_docs_node_count = _tagger("node_count")
+process_docs_node_degree = _tagger("node_degree")
+process_docs_reachability = _tagger("reachability")
+process_docs_shortest_path = _tagger("shortest_path")
+process_docs_triangle_counting = _tagger("triangle_counting")
 
 
-def _normalize_prediction(pred: str, gt_answer: str) -> str:
-    """Normalise model prediction using the same strategy as the ground truth."""
-    gt_clean = _clean(gt_answer)
-    if _is_yesno(gt_clean):
-        # Extract first yes/no word anywhere in the prediction
-        first = _clean(pred).split()[0].lower() if pred.strip() else ""
-        if first in {"yes", "no"}:
-            return first
-        lower = pred.lower()
-        if lower.startswith("yes"):
-            return "yes"
-        if lower.startswith("no"):
-            return "no"
-        return first
-    if _is_list(gt_clean):
-        items = [item.strip() for item in _clean(pred).split(",") if item.strip()]
-        try:
-            items = sorted(items, key=lambda x: int(x))
-        except ValueError:
-            items = sorted(items)
-        return ", ".join(items)
-    match = re.search(r"-?\d+(?:\.\d+)?", pred)
-    return match.group(0) if match else _clean(pred).lower()
+def _as_prompt_doc(doc: dict) -> dict:
+    # The stored question ends "\nA: "; trimming the space leaves the same
+    # "Q: ...\nA:" shape the benchmark stores, which templates know how to strip.
+    return {"task": f"graphqa/{doc['graphqa_config']}", "variant": "text", "prompt": doc["question"].rstrip()}
 
-
-# ---------------------------------------------------------------------------
-# lmms-eval interface
-# ---------------------------------------------------------------------------
 
 def google_graphqa_doc_to_visual(doc):
-    """Text-only task — no visual input."""
+    """Text-only task: no image of its own. Exemplar images come from the template."""
     return []
 
 
 def google_graphqa_doc_to_text(doc, lmms_eval_specific_kwargs=None):
-    """Return the question string (already ends with 'A: ')."""
-    kwargs = lmms_eval_specific_kwargs or {}
-    pre = kwargs.get("pre_prompt", "")
-    post = kwargs.get("post_prompt", "")
-    return f"{pre}{doc['question']}{post}"
+    template = active_template()
+    pdoc = _as_prompt_doc(doc)
+    text, _ = render.to_flat(template.turns(pdoc), template.system(pdoc), [])
+    return text
 
 
 def google_graphqa_doc_to_messages(doc, lmms_eval_specific_kwargs=None):
-    """Build a text-only ChatMessages-protocol message (no image content)."""
-    text = google_graphqa_doc_to_text(doc, lmms_eval_specific_kwargs)
-    return [{"role": "user", "content": [{"type": "text", "text": text}]}]
+    template = active_template()
+    pdoc = _as_prompt_doc(doc)
+    return render.to_messages(template.turns(pdoc), template.system(pdoc), [])
 
 
 def google_graphqa_process_results(doc, results):
-    """Score a single sample and return per-sample accuracy."""
-    prediction = results[0] if results else ""
-    gt_answer = str(doc.get("answer", ""))
-
-    norm_pred = _normalize_prediction(prediction, gt_answer)
-    norm_gt = _normalize_answer(gt_answer)
-
-    score = 1.0 if norm_pred == norm_gt else 0.0
-    return {"accuracy": score}
-
-
-def google_graphqa_aggregate_results(results):
-    """Aggregate per-sample accuracy scores into an overall mean."""
-    if not results:
-        return 0.0
-    overall = sum(results) / len(results)
-    eval_logger.info(f"google_graphqa | overall accuracy: {overall:.3f} ({int(sum(results))}/{len(results)})")
-    return overall
+    template = active_template()
+    pdoc = _as_prompt_doc(doc)
+    spec = template.answer_spec(pdoc["task"])
+    if isinstance(spec, LabelAnswer):
+        spec = dataclasses.replace(spec, options=_LABEL_OPTIONS.search(doc["task_description"]).groups())
+    gold = spec.parse(str(doc["answer"]))
+    return {"accuracy": float(spec.parse(results[0] if results else "") == gold)}

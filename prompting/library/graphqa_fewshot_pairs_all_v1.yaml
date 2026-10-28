@@ -1,0 +1,39 @@
+id: graphqa_fewshot_pairs_all_v1
+summary: >-
+  fewshot_pairs_all_v1 before a GraphQA text question: the same six worked
+  picture examples (three graphs, each plain then disguised), then a graph
+  described in text. Tests whether the picture examples transfer to text.
+# Each exemplar keeps its own task's answer format (file_template.turns).
+answer_style: cot
+strip_answer_cue: true
+
+exemplars:
+  - "shortest_path_direct_ex1"
+  - "shortest_path_disguise_ex1"
+  - "coloring_direct_ex3"
+  - "coloring_disguise_ex3"
+  - "directed_connectivity_direct_ex1"
+  - "directed_connectivity_disguise_ex1"
+
+user_turn: |-
+  {question}
+
+  Think step by step about what the image shows, then answer.
+  {instruction}
+
+# The GraphQA question is text: same wording as the exemplars' turns, minus the
+# picture reference.
+question_turn: |-
+  {question}
+
+  Think step by step, then answer.
+  {instruction}
+
+budget:
+  max_new_tokens: 8192
+  temperature: 0.6
+  do_sample: true
+
+# Six exemplar images, ~8.3k vision tokens (the shortest-path map alone ~6.2k),
+# plus a text question of at most ~1k tokens: ~11k prompt + 8192 generation.
+min_window: 24576

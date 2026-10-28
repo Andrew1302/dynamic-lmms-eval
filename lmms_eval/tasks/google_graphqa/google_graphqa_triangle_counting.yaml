@@ -1,3 +1,4 @@
 task: "google_graphqa_triangle_counting"
 dataset_name: triangle_counting
 include: _default_template_yaml
+process_docs: !function utils.process_docs_triangle_counting

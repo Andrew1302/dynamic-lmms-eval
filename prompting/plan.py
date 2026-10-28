@@ -185,6 +185,7 @@ def build_plan(
     system_prompt: str = "internvl_r1",
     force_close: bool = True,
     card_overrides: dict[str, str] | None = None,
+    lmms_tasks: str | None = None,
 ) -> Plan:
     profile = profile_for(pretrained)
     card = {field: cast(card_overrides[var]) for var, (field, cast) in CARD_OVERRIDES.items() if (card_overrides or {}).get(var)}
@@ -236,7 +237,8 @@ def build_plan(
     return Plan(
         model=backend,
         model_args=model_args,
-        tasks=_task_list(tasks),
+        # Another benchmark (e.g. google_graphqa) names its lmms-eval tasks itself.
+        tasks=lmms_tasks or _task_list(tasks),
         batch_size=batch_size,
         output_path=f"./logs/{job_name}",
         gen_kwargs=resolve_budget(template, profile, thinking),
@@ -255,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pretrained", required=True)
     ap.add_argument("--thinking", default="0")
     ap.add_argument("--tasks", default="coloring directed_connectivity shortest_path")
+    ap.add_argument("--lmms-tasks", default=None, help="lmms-eval task names, verbatim, instead of expanding --tasks")
     ap.add_argument("--job-name", required=True)
     ap.add_argument("--prompt-id", default=DEFAULT_PROMPT_ID)
     ap.add_argument("--backend", default=None, help="override the profile's backend (e.g. run InternVL through vllm)")
@@ -273,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
         system_prompt=args.system_prompt,
         force_close=args.force_close != "0",
         card_overrides=dict(os.environ),
+        lmms_tasks=args.lmms_tasks,
     )
     if args.format == "json":
         print(json.dumps(dataclasses.asdict(plan), indent=2))

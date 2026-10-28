@@ -1,3 +1,4 @@
 task: "google_graphqa_reachability"
 dataset_name: reachability
 include: _default_template_yaml
+process_docs: !function utils.process_docs_reachability
