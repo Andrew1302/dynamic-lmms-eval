@@ -74,7 +74,13 @@ _INTERNVL_R1_V3_DECISIVE = """Reason step by step inside <think> and </think>, t
 
 _INTERNVL_R1_V4_STEPBUDGET = """Reason inside <think> and </think> using at most a few short steps — no more than necessary to reach the answer. Once you have the answer, verify it a single time, then close </think> and give the final answer on its own line. Never revisit earlier steps or restart your analysis."""
 
+# The system message InternVLChatModel.chat() injects from its internvl2_5
+# conversation template, i.e. what the HF internvl3_5 wrapper sends. The
+# tokenizer chat template vllm applies has none, so HF-parity runs pass it.
+_INTERNVL_HF_DEFAULT_SYSTEM_PROMPT = "你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。"
+
 _SYSTEM_PROMPT_PRESETS = {
+    "internvl_hf_default": _INTERNVL_HF_DEFAULT_SYSTEM_PROMPT,
     "internvl_r1": _INTERNVL_R1_SYSTEM_PROMPT,
     "internvl_r1_v1": _INTERNVL_R1_V1_COMMIT,
     "internvl_r1_v2": _INTERNVL_R1_V2_CONCISE,

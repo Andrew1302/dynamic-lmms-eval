@@ -95,6 +95,8 @@ LMMS_TASKS="$(IFS=,; echo "${_lmms_tasks[*]}")"
 case "$MODEL_PRETRAINED" in
     *Qwen3-VL*)                   MODEL_NAME="qwen3_vl" ;;
     *Qwen2.5-VL*|*Qwen2_5-VL*)    MODEL_NAME="qwen2_5_vl" ;;
+    # bf16 38B (77 GB) cannot run through the HF wrapper on 2x32 GiB.
+    *InternVL3_5-38B*)            MODEL_NAME="vllm" ;;
     *InternVL3*|*internvl3*)      MODEL_NAME="internvl3_5" ;;
     *LLaVA-OneVision-1.5*)        MODEL_NAME="llava_onevision1_5" ;;
     *MiniCPM-V*)                  MODEL_NAME="minicpm_v" ;;
@@ -166,6 +168,15 @@ case "$MODEL_PRETRAINED" in
             VLLM_MAX_MODEL_LEN=16384
         fi
         ;;
+    *gemma-4-31B*)
+        # bf16 weights (62 GB) leave no KV room even on 2x32 GiB, so fp8 LM as for
+        # Qwen/InternVL. vision_tower is built from transformers modules (not vllm
+        # LinearBase, so never fp8); embed_vision is kept bf16 explicitly.
+        VLLM_MAX_MODEL_LEN=16384
+        VLLM_QUANT=",quantization=fp8"
+        export FP8_KEEP_BF16_PATTERNS="vision_tower.,embed_vision."
+        export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+        ;;
     *InternVL3*|*internvl3*)
         # InternVL3.5-4B via vllm, fp8-quantized. In bf16 the 8.88 GiB weights
         # left only a ~9k-token window on the 12 GiB card, which truncated the
@@ -223,6 +234,33 @@ case "$MODEL_PRETRAINED" in
         ;;
 esac
 
+# ~30B rebuttal panel (c2d, 2x RTX 5090 32 GiB). Even fp8 weights (28-38 GB)
+# leave no room on one card, so split across both GPUs; the family settings
+# above (fp8 LM + bf16 vision, window, prompts) otherwise stand. Pipeline, not
+# tensor, parallel where the model supports it: the cards share only a PCIe host
+# bridge (no P2P), and TP syncs every layer while PP crosses once per step.
+# Gemma-4 fails under PP in vllm 0.19.1 (IntermediateTensors.get), so it uses
+# TP; its fixed per-image token budget keeps prompts short. Qwen's native-res
+# shortest-path maps run ~6k tokens, so the default 8k prefill budget fits ~1;
+# InternVL's <=7 tiles stay ~1.4k, and a 32k profile batch OOMs the 38B.
+VLLM_SPLIT_ARG=""
+case "$MODEL_PRETRAINED" in
+    *Qwen3.5-27B*) VLLM_SPLIT_ARG=",pipeline_parallel_size=2,max_num_batched_tokens=32768" ;;
+    *gemma-4-31B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2,max_num_batched_tokens=32768" ;;
+    # Under PP vllm replicates the 6B bf16 InternViT (~11 GB) on every stage,
+    # which no longer fits; TP shards it across the cards.
+    *InternVL3_5-38B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2" ;;
+esac
+if [ -n "$VLLM_SPLIT_ARG" ]; then
+    VLLM_GPU_UTIL=0.90
+    VLLM_MAX_NUM_SEQS=128
+fi
+# The TP-sharded 38B leaves ~1 GiB for KV at 0.90; its prompts are <=7 tiles
+# (~1.9k tokens) + a 64-token answer, so a 4k window loses nothing.
+case "$MODEL_PRETRAINED" in
+    *InternVL3_5-38B*) VLLM_GPU_UTIL=0.95; VLLM_MAX_MODEL_LEN=4096 ;;
+esac
+
 # Large-GPU overrides. On the 12 GiB VMs these env vars are unset, so the
 # per-model defaults above stand. A conf (e.g. the c2d/RTX-5090 InternVL jobs)
 # may export VLLM_GPU_UTIL_OVERRIDE / VLLM_MAX_NUM_SEQS_OVERRIDE /
@@ -249,9 +287,10 @@ esac
 # Coerce a concise answer with a directive appended to the user turn — only Qwen,
 # only no-think (the think arm must stay free to reason). reasoning_prompt lands
 # the directive at the end of the user message; the wrapper turns \n into newlines.
+# Gemma-4-31B shows the same failure on shortest path (E2B answered tersely).
 VLLM_TERSE=""
 case "$MODEL_PRETRAINED" in
-    *Qwen3.5*)
+    *Qwen3.5*|*gemma-4-31B*)
         [ "$THINKING" = "0" ] && VLLM_TERSE=',reasoning_prompt=\n\nReply with only the final answer and nothing else. No reasoning or explanation.' ;;
 esac
 
@@ -284,6 +323,9 @@ case "$MODEL_PRETRAINED" in
         # internvl_r1_v2 | _v3 | _v4) for prompt-tuning experiments; default is
         # the committed internvl_r1.
         VLLM_MODEL_THINK=""
+        # INTERNVL_HF_PARITY=1 reproduces the HF internvl3_5 wrapper's input on
+        # vllm: its default system message and its max_num=6 tile cap.
+        [ "${INTERNVL_HF_PARITY:-0}" = "1" ] && VLLM_MODEL_THINK=',system_prompt=internvl_hf_default,hf_overrides={"max_dynamic_patch":6}'
         [ "$THINKING" = "1" ] && VLLM_MODEL_THINK=",system_prompt=${INTERNVL_R1_VARIANT:-internvl_r1}${VLLM_REASONING}"
         ;;
     *)
@@ -291,7 +333,7 @@ case "$MODEL_PRETRAINED" in
         ;;
 esac
 
-VLLM_DEFAULT_ARGS="model=$MODEL_PRETRAINED,gpu_memory_utilization=$VLLM_GPU_UTIL,max_model_len=$VLLM_MAX_MODEL_LEN,max_num_seqs=$VLLM_MAX_NUM_SEQS,enforce_eager=True,dtype=bfloat16,trust_remote_code=True,limit_mm_per_prompt={\"image\":1}${VLLM_MODEL_THINK}${VLLM_QUANT}"
+VLLM_DEFAULT_ARGS="model=$MODEL_PRETRAINED,gpu_memory_utilization=$VLLM_GPU_UTIL,max_model_len=$VLLM_MAX_MODEL_LEN,max_num_seqs=$VLLM_MAX_NUM_SEQS,enforce_eager=True,dtype=bfloat16,trust_remote_code=True,limit_mm_per_prompt={\"image\":1}${VLLM_MODEL_THINK}${VLLM_QUANT}${VLLM_SPLIT_ARG}"
 case "$MODEL_NAME" in
     vllm|vllm_chat)
         : "${MODEL_ARGS:=$VLLM_DEFAULT_ARGS}" ;;
@@ -485,9 +527,11 @@ else
     # truncates. Other models keep the task-yaml default (their no-think numbers
     # already landed at 64).
     case "$MODEL_PRETRAINED" in
-        *Qwen3.5*) EXTRA_LMMS_ARGS+=(--gen_kwargs "max_new_tokens=$ANSWER_BUDGET") ;;
+        *Qwen3.5*|*gemma-4-31B*) EXTRA_LMMS_ARGS+=(--gen_kwargs "max_new_tokens=$ANSWER_BUDGET") ;;
     esac
 fi
+
+[ -n "$LMMS_LIMIT" ] && EXTRA_LMMS_ARGS+=(--limit "$LMMS_LIMIT")
 
 if [ "$CHUNK_SIZE" -le 0 ]; then
     # Monolithic path: one symlink, one lmms-eval invocation. Identical to
@@ -530,8 +574,6 @@ for chunk in "${CHUNK_NAMES[@]}"; do
     # of this chunk so we don't end up with two timestamps under the same
     # chunk dir (would confuse the merger's TOC-order pass).
     rm -rf "$chunk_out"
-
-[ -n "$LMMS_LIMIT" ] && EXTRA_LMMS_ARGS+=(--limit "$LMMS_LIMIT")
 
     echo "in_progress" > "$status_file"
     _point_canonical_dataset_at "$(realpath "$DATASET_DIR/chunks/$chunk")"
