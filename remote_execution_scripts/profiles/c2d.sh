@@ -12,13 +12,12 @@
 # evict the co-located training job on GPU0/GPU1. See run_eval c2d overrides.
 # =============================================================================
 
-VM_USER="${VM_USER:-andrew.carvalho}"
-VM_HOST="${VM_HOST:-200.144.192.77}"
-VM_PORT="${VM_PORT:-1232}"
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/box.sh"
+box_identity C2D_S12
 
 # No sudo on this box and /projetos is root-owned, so we live in our own home
 # (same 7.2T root partition, private, not inside anyone else's work).
-REMOTE_SSD_BASE="${REMOTE_SSD_BASE:-/home/andrew.carvalho/dynamic_graphqa}"
+REMOTE_SSD_BASE="${REMOTE_SSD_BASE:-/home/${VM_USER}/dynamic_graphqa}"
 
 # Dedicated key for this box (the shared vm_key does not work here).
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/vm_c2d_s12}"

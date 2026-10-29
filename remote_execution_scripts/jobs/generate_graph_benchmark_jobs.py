@@ -57,6 +57,15 @@ MODELS_4B = [
 ]
 
 
+# Rebuttal ~30B panel (dense), run on c2d with tensor parallelism over both
+# RTX 5090s. Per-model vllm settings live in run_eval.sh.
+MODELS_LARGE = [
+    Model("qwen35_27b", "Qwen/Qwen3.5-27B"),
+    Model("gemma4_31b", "google/gemma-4-31B-it"),
+    Model("internvl35_38b", "OpenGVLab/InternVL3_5-38B"),
+]
+_FROZEN_MANIFEST_DIR = "examples/models/dynamic_graph_benchmark/frozen_datasets"
+
 STANDARD_N = 5000
 ABLATION_N = 500
 # Difficulty-separated label/color ablation: n per task per difficulty. The
@@ -142,13 +151,9 @@ _FOOTER = textwrap.dedent("""\
     REMOTE_SETUP_CMD="uv sync && uv pip install adjustText cartopy"
 
     REMOTE_RUN_CMD="bash examples/models/dynamic_graph_benchmark/run_eval.sh"
-
-    RESULT_PATHS=(
-        "logs/${JOB_NAME}"
-        "${DATASET_DIR}"
-        "${DATASET_DIR}_images"
-    )
 """)
+
+_RESULT_PATHS = ('"logs/${JOB_NAME}"', '"${DATASET_DIR}"', '"${DATASET_DIR}_images"')
 
 
 def _compare_pairs_block(tasks: str) -> str:
@@ -175,13 +180,15 @@ def _write_conf(
     name: str,
     description: str,
     env: dict[str, str],
+    dataset_dir: str | None = None,
+    result_paths: tuple[str, ...] = _RESULT_PATHS,
 ) -> Path:
     """Write a single bash-sourceable conf. ``env`` keys are exported."""
     lines: list[str] = [_PREAMBLE, f"# {description}\n"]
     # Each env var as a bash assignment (sourced into the parent shell
     # via 01_deploy.sh / 02_run.sh / run_eval.sh's env contract).
     lines.append(f'JOB_NAME="{name}"\n')
-    lines.append(f'DATASET_DIR="./dataset_{name}"\n')
+    lines.append(f'DATASET_DIR="{dataset_dir or f"./dataset_{name}"}"\n')
     # Provenance: which numbered campaign this job belongs to. 04_fetch.sh files
     # the fetched run under this campaign in remote_results/. Empty for
     # smoke/experimental jobs (they land in _scratch/).
@@ -193,6 +200,7 @@ def _write_conf(
     lines.append("export DATASET_DIR\n")
     lines.append("export JOB_NAME\n")
     lines.append(_FOOTER)
+    lines.append("\nRESULT_PATHS=(\n" + "".join(f"    {p}\n" for p in result_paths) + ")\n")
     # COMPARE_PAIRS is derived from the job's TASKS so single-task jobs (e.g.
     # the coloring re-run) don't reference pairs with no data — see
     # _compare_pairs_block. TASKS defaults to all three tasks via _standard_env.
@@ -244,6 +252,66 @@ def main() -> None:
                 env=env,
             )
             batches["standard"].append(name)
+
+    # --- Rebuttal: standard re-run with the ~30B panel (campaign 19) ----------
+    # Inputs are the exact 10_standard datasets, frozen + checksum-verified
+    # (run_eval FROZEN_DATASET_MANIFEST): the generator code that produced them
+    # was never committed, so regenerating cannot reproduce them byte for byte.
+    # One batch per model (the whole c2d box serves one model at a time), plus a
+    # 10-row/task hard smoke per model that files into _scratch.
+    for m in MODELS_LARGE:
+        batches[f"large_standard_{m.short}"] = []
+        for diff in STANDARD_DIFFICULTIES:
+            env = _standard_env(STANDARD_DIFF_N, CHUNK_STANDARD)
+            env["DIFFICULTY"] = diff
+            env.pop("DIFFICULTY_OVERRIDES", None)
+            env["MODEL_PRETRAINED"] = m.pretrained
+            env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}.sha256"
+            if m.short.startswith("internvl"):
+                env["INTERNVL_HF_PARITY"] = "1"
+            frozen = dict(dataset_dir=f"./frozen_datasets/10_standard_{diff}",
+                          result_paths=('"logs/${JOB_NAME}"',))
+            name = f"graph_bench_large_standard_{diff}_{m.short}"
+            _write_conf(
+                name=name,
+                description=f"Rebuttal standard run (frozen 10_standard {diff} inputs, n={STANDARD_DIFF_N}/task) for {m.pretrained}",
+                env=env, **frozen,
+            )
+            batches[f"large_standard_{m.short}"].append(name)
+            if diff == "hard":
+                smoke = f"graph_bench_large_smoke_hard_{m.short}"
+                _write_conf(
+                    name=smoke,
+                    description=f"Smoke (LMMS_LIMIT=10/task/chunk) of {name}",
+                    env={**env, "LMMS_LIMIT": "10"}, **frozen,
+                )
+                batches[f"large_smoke_{m.short}"] = [smoke]
+
+    # Backend bridge: 10_standard ran InternVL3.5-4B through the HF wrapper (bf16),
+    # but the 38B only fits through vllm (fp8 LM). Re-running the 4B through the
+    # 38B's exact vllm path on the same frozen inputs isolates the backend effect.
+    batches["large_bridge_internvl35_4b"] = []
+    for diff in STANDARD_DIFFICULTIES:
+        env = _standard_env(STANDARD_DIFF_N, CHUNK_STANDARD)
+        env["DIFFICULTY"] = diff
+        env.pop("DIFFICULTY_OVERRIDES", None)
+        env["MODEL_PRETRAINED"] = "OpenGVLab/InternVL3_5-4B"
+        env["MODEL_NAME_OVERRIDE"] = "vllm"
+        env["INTERNVL_HF_PARITY"] = "1"
+        env["VLLM_GPU_UTIL_OVERRIDE"] = "0.90"
+        env["VLLM_MAX_NUM_SEQS_OVERRIDE"] = "128"
+        env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}.sha256"
+        name = f"graph_bench_large_bridge_{diff}_internvl35_4b"
+        _write_conf(
+            name=name,
+            description=f"Backend bridge: InternVL3.5-4B via the 38B vllm path (frozen 10_standard {diff} inputs)",
+            env=env, dataset_dir=f"./frozen_datasets/10_standard_{diff}",
+            result_paths=('"logs/${JOB_NAME}"',),
+        )
+        batches["large_bridge_internvl35_4b"].append(name)
+    # The whole campaign as one on-box queue (run_batch_vm.sh), InternVL last.
+    batches["large_all"] = [n for m in MODELS_LARGE for n in batches[f"large_standard_{m.short}"]]
+    batches["large_all"] += batches["large_bridge_internvl35_4b"]
 
     # NOTE (2026-07-16): χ-controlled coloring (uniform {2,3,4}, linear 2→3→4)
     # is now the prepare tool's UNCONDITIONAL behavior, so the old separate

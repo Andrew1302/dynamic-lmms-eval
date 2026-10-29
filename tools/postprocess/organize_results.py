@@ -47,6 +47,9 @@ MODELS = {
     "internvl35_4b": "internvl",
     "qwen35_4b": "qwen",
     "gemma4_e2b": "gemma",
+    "qwen35_27b": "qwen27b",
+    "gemma4_31b": "gemma31b",
+    "internvl35_38b": "internvl38b",
 }
 
 _DIFF = r"(?P<diff>easy|medium|hard)"
@@ -57,6 +60,10 @@ _COL = r"(?:(?P<col>coloring)_)?"  # optional coloring-only job marker
 # coloring); they stay on disk untouched as the archive. Everything fetched from
 # 2026-07-16 on files into the fresh 10+ tree so old and new results never mix.
 SPECS: list[tuple[re.Pattern, str, str]] = [
+    (re.compile(rf"^large_standard_{_DIFF}_{_MODEL}$"),
+     "19_standard_large", "{model}_{diff}"),
+    (re.compile(rf"^large_bridge_{_DIFF}_{_MODEL}$"),
+     "19_standard_large", "{model}_{diff}_vllm"),
     (re.compile(rf"^scram_(?P<arm>think|nothink)_{_COL}{_DIFF}_{_MODEL}$"),
      "17_abl_scram", "{model}_{diff}_{arm}"),
     (re.compile(rf"^thinkadj500inc_(?P<arm>think|nothink)_{_COL}{_DIFF}_{_MODEL}$"),
@@ -117,6 +124,7 @@ CAMPAIGN_DESC = {
     "15_abl_think": "Thinking on/off ablation (image-only prompt). Both arms, n=100/task, all three tasks.",
     "16_abl_thinkadj": "Thinking x adjacency-list ablation. Both arms, n=100/task, all three tasks; _inc marks the deferred 400-sample increment (pool for n=500).",
     "17_abl_scram": "Scrambled ('no-info') image control + adjacency list. Both arms, 3 difficulties; Qwen + InternVL required, Gemma optional.",
+    "19_standard_large": "Rebuttal: 10_standard re-run with ~30B models on c2d (2x RTX 5090; Qwen PP=2, Gemma/InternVL TP=2). Byte-identical inputs: the exact 10_standard datasets, frozen and checksum-verified (no regeneration). *_vllm leaves = InternVL3.5-4B backend bridge. See RESULTS.md.",
 }
 
 SAMPLES_RE = re.compile(r"^(?P<ts>\d{8}_\d{6})_samples_(?P<task>.+)\.jsonl$")
