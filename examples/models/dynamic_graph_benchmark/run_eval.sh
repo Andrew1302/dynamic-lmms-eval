@@ -63,6 +63,12 @@ set -euo pipefail
 : "${CONSTRAINT_VALUES:=}"
 : "${SAMPLES_PER_VALUE:=}"
 : "${SEED:=42}"
+# Frozen inputs: a committed sha256 manifest (repo-relative) of a dataset that an
+# earlier campaign prepared, copied verbatim into DATASET_DIR. Prepare is skipped
+# and the run aborts on any mismatch, so a new model sees byte-identical inputs.
+: "${FROZEN_DATASET_MANIFEST:=}"
+# Per-task row cap forwarded to lmms-eval --limit (smoke runs only).
+: "${LMMS_LIMIT:=}"
 
 # CHUNK_SIZE controls per-chunk row count for resumable runs. 0/unset keeps
 # the original monolithic path: one prepare + one lmms-eval invocation across
@@ -419,7 +425,16 @@ if [ "$CHUNK_SIZE" -gt 0 ]; then
     PREPARE_ARGS+=(--chunk-size "$CHUNK_SIZE" --reset-status-dir "$RUNS_CHUNK_DIR")
 fi
 
-python tools/prepare_dynamic_graph_benchmark.py "${PREPARE_ARGS[@]}"
+if [ -n "$FROZEN_DATASET_MANIFEST" ]; then
+    echo "[run_eval] frozen dataset: verifying $DATASET_DIR against $FROZEN_DATASET_MANIFEST (prepare skipped)"
+    if ! (cd "$DATASET_DIR" && sha256sum --quiet --strict -c "$OLDPWD/$FROZEN_DATASET_MANIFEST"); then
+        echo "[run_eval] FATAL: $DATASET_DIR does not match $FROZEN_DATASET_MANIFEST" >&2
+        exit 3
+    fi
+    echo "[run_eval] frozen dataset: $(wc -l < "$FROZEN_DATASET_MANIFEST") files verified"
+else
+    python tools/prepare_dynamic_graph_benchmark.py "${PREPARE_ARGS[@]}"
+fi
 
 # --- Step 2: run lmms-eval -----------------------------------------------------
 
@@ -515,6 +530,8 @@ for chunk in "${CHUNK_NAMES[@]}"; do
     # of this chunk so we don't end up with two timestamps under the same
     # chunk dir (would confuse the merger's TOC-order pass).
     rm -rf "$chunk_out"
+
+[ -n "$LMMS_LIMIT" ] && EXTRA_LMMS_ARGS+=(--limit "$LMMS_LIMIT")
 
     echo "in_progress" > "$status_file"
     _point_canonical_dataset_at "$(realpath "$DATASET_DIR/chunks/$chunk")"
