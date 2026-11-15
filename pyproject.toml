@@ -205,6 +205,7 @@ lmms-eval-ui = "lmms_eval.tui.cli:main"
 # fp8-quantized VLM runs (fp8 vision-blindness fix, see lmms_eval/vllm_plugins.py).
 [project.entry-points."vllm.general_plugins"]
 lmms_fp8_keep_bf16 = "lmms_eval.vllm_plugins:fp8_keep_bf16"
+lmms_thinking_budget_preempt_fix = "lmms_eval.vllm_plugins:thinking_budget_preempt_fix"
 
 [project.urls]
 Homepage = "https://lmms-lab.github.io"
