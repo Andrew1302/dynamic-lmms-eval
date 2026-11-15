@@ -30,7 +30,11 @@ generation_kwargs:
 #       answer. run_eval.sh runs Gemma's thinking arm with
 #       skip_special_tokens=False so these delimiters survive into the response;
 #       confirmed verbatim from a Gemma probe (probe_gemma.py).
-reasoning_tags: [["<think>", "</think>"], ["<|channel>", "<channel|>"]]
+#   - ["to=self<|message|>", "<|eom|>"] then ["<|start|>", "<|message|>"]
+#       Muse-Glimmer thinking (skip_special_tokens=False): drop each to=self
+#       reasoning channel, then the "<|start|>assistant to=user<|message|>"
+#       answer header. A truncated reasoning channel leaves no answer.
+reasoning_tags: [["<think>", "</think>"], ["<|channel>", "<channel|>"], ["to=self<|message|>", "<|eom|>"], ["<|start|>", "<|message|>"]]
 
 process_results: !function utils.dynamic_graph_benchmark_process_results
 metric_list:

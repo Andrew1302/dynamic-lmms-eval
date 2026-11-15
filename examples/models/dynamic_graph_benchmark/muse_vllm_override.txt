@@ -1,0 +1,3 @@
+# uv pip --override for the Muse-Glimmer venv (profile c2d_muse): the arch needs vllm >= 0.28,
+# while the main campaign stays pinned to 0.19.1 in pyproject.toml / uv.lock.
+vllm==0.32.0

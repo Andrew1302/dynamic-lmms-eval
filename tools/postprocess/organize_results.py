@@ -50,6 +50,7 @@ MODELS = {
     "qwen35_27b": "qwen27b",
     "gemma4_31b": "gemma31b",
     "internvl35_38b": "internvl38b",
+    "museglimmer_30b": "muse30b",
 }
 
 _DIFF = r"(?P<diff>easy|medium|hard)"
@@ -64,6 +65,18 @@ SPECS: list[tuple[re.Pattern, str, str]] = [
      "19_standard_large", "{model}_{diff}"),
     (re.compile(rf"^large_bridge_{_DIFF}_{_MODEL}$"),
      "19_standard_large", "{model}_{diff}_vllm"),
+    (re.compile(rf"^muse_standard_{_DIFF}_{_MODEL}$"),
+     "20_standard_muse", "{model}_{diff}"),
+    (re.compile(rf"^large_think_{_DIFF}_{_MODEL}$"),
+     "21_abl_think_large", "{model}_{diff}_think"),
+    (re.compile(rf"^adjpts_(?P<arm>think|nothink)_{_DIFF}_{_MODEL}$"),
+     "22_abl_adjpoints", "{model}_{diff}_{arm}_adjpts"),
+    (re.compile(rf"^adjfull_(?P<arm>think|nothink)_{_DIFF}_{_MODEL}$"),
+     "22_abl_adjpoints", "{model}_{diff}_{arm}_adj"),
+    (re.compile(rf"^noimg_(?P<arm>think|nothink)_{_DIFF}_{_MODEL}$"),
+     "23_abl_noimage", "{model}_{diff}_{arm}"),
+    (re.compile(rf"^hires_(?P<arm>think|nothink)_{_DIFF}_{_MODEL}$"),
+     "24_abl_hires2x", "{model}_{diff}_{arm}"),
     (re.compile(rf"^scram_(?P<arm>think|nothink)_{_COL}{_DIFF}_{_MODEL}$"),
      "17_abl_scram", "{model}_{diff}_{arm}"),
     (re.compile(rf"^thinkadj500inc_(?P<arm>think|nothink)_{_COL}{_DIFF}_{_MODEL}$"),
@@ -125,6 +138,11 @@ CAMPAIGN_DESC = {
     "16_abl_thinkadj": "Thinking x adjacency-list ablation. Both arms, n=100/task, all three tasks; _inc marks the deferred 400-sample increment (pool for n=500).",
     "17_abl_scram": "Scrambled ('no-info') image control + adjacency list. Both arms, 3 difficulties; Qwen + InternVL required, Gemma optional.",
     "19_standard_large": "Rebuttal: 10_standard re-run with ~30B models on c2d (2x RTX 5090; Qwen PP=2, Gemma/InternVL TP=2). Byte-identical inputs: the exact 10_standard datasets, frozen and checksum-verified (no regeneration). *_vllm leaves = InternVL3.5-4B backend bridge. See RESULTS.md.",
+    "20_standard_muse": "Rebuttal: 10_standard re-run with Muse-Glimmer-30B (vllm 0.32 in a separate c2d venv, PP=2, fp8 LM + bf16 vision, answer-channel no-think template). Same frozen inputs as 19_standard_large.",
+    "22_abl_adjpoints": "Rebuttal P1: image + adjacency list (+ the question's endpoints in text for the disguise, *_adjpts; *_adj = the 4B thinkadj prompts as-is). First 100/task of the frozen 10_standard images, both arms.",
+    "23_abl_noimage": "Rebuttal P2: the main experiment with no image sent (NO_IMAGE=1), first 100/task, both arms.",
+    "24_abl_hires2x": "Rebuttal P3: conn and coloring disguise re-rendered at 2x (maze cell_px 18->36, coloring map dpi 150->300), same instances, first 100/task; Pair uses the frozen 1x originals.",
+    "21_abl_think_large": "Rebuttal: thinking arm for the ~30B panel on the same instances as 15_abl_think (first 100/task of the frozen 10_standard datasets). The no-think arm is the matching rows (doc_id < 100) of 19_standard_large.",
 }
 
 SAMPLES_RE = re.compile(r"^(?P<ts>\d{8}_\d{6})_samples_(?P<task>.+)\.jsonl$")

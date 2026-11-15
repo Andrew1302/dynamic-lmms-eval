@@ -65,6 +65,8 @@ MODELS_LARGE = [
     Model("internvl35_38b", "OpenGVLab/InternVL3_5-38B"),
 ]
 _FROZEN_MANIFEST_DIR = "examples/models/dynamic_graph_benchmark/frozen_datasets"
+MODEL_MUSE = Model("museglimmer_30b", "meta-models/Muse-Glimmer-30B")
+_MUSE_OVERRIDE = "examples/models/dynamic_graph_benchmark/muse_vllm_override.txt"
 
 STANDARD_N = 5000
 ABLATION_N = 500
@@ -112,6 +114,8 @@ CHUNK_SWEEP = 200
 # think arm uses a smaller chunk so a mid-run failure resumes with less lost work.
 THINK_ABLATION_N = 100
 CHUNK_THINK = 50
+# The frozen first-100 subsets are pre-chunked at 200 rows (3 chunks per job).
+CHUNK_THINK_LARGE = 200
 
 # Thinking-ablation panel — all three 4B models. Qwen3.5-4B is now included:
 # its no-think arm is coerced terse by a reasoning_prompt directive (fits the
@@ -148,12 +152,13 @@ _FOOTER = textwrap.dedent("""\
         "uv.lock"
     )
 
-    REMOTE_SETUP_CMD="uv sync && uv pip install adjustText cartopy"
+    REMOTE_SETUP_CMD="__SETUP_CMD__"
 
     REMOTE_RUN_CMD="bash examples/models/dynamic_graph_benchmark/run_eval.sh"
 """)
 
 _RESULT_PATHS = ('"logs/${JOB_NAME}"', '"${DATASET_DIR}"', '"${DATASET_DIR}_images"')
+_SETUP_CMD = "uv sync && uv pip install adjustText cartopy"
 
 
 def _compare_pairs_block(tasks: str) -> str:
@@ -182,6 +187,7 @@ def _write_conf(
     env: dict[str, str],
     dataset_dir: str | None = None,
     result_paths: tuple[str, ...] = _RESULT_PATHS,
+    setup_cmd: str = _SETUP_CMD,
 ) -> Path:
     """Write a single bash-sourceable conf. ``env`` keys are exported."""
     lines: list[str] = [_PREAMBLE, f"# {description}\n"]
@@ -199,7 +205,7 @@ def _write_conf(
         lines.append(f'export {k}="{v}"\n')
     lines.append("export DATASET_DIR\n")
     lines.append("export JOB_NAME\n")
-    lines.append(_FOOTER)
+    lines.append(_FOOTER.replace("__SETUP_CMD__", setup_cmd))
     lines.append("\nRESULT_PATHS=(\n" + "".join(f"    {p}\n" for p in result_paths) + ")\n")
     # COMPARE_PAIRS is derived from the job's TASKS so single-task jobs (e.g.
     # the coloring re-run) don't reference pairs with no data — see
@@ -286,6 +292,13 @@ def main() -> None:
                     env={**env, "LMMS_LIMIT": "10"}, **frozen,
                 )
                 batches[f"large_smoke_{m.short}"] = [smoke]
+                # Thinking probe on the same smoke rows: does reasoning close the
+                # gap to the frontier probe (GPT-5.6 reasons; the standard arm doesn't)?
+                if m.short == "qwen35_27b":
+                    think = f"graph_bench_large_smokethink_hard_{m.short}"
+                    _write_conf(name=think, description=f"Thinking probe on the smoke rows of {name}",
+                                env={**env, "LMMS_LIMIT": "10", "THINKING": "1"}, **frozen)
+                    batches[f"large_smokethink_{m.short}"] = [think]
 
     # Backend bridge: 10_standard ran InternVL3.5-4B through the HF wrapper (bf16),
     # but the 38B only fits through vllm (fp8 LM). Re-running the 4B through the
@@ -309,6 +322,172 @@ def main() -> None:
             result_paths=('"logs/${JOB_NAME}"',),
         )
         batches["large_bridge_internvl35_4b"].append(name)
+    # Thinking arm for the ~30B panel (campaign 21), comparable to 15_abl_think:
+    # its instances are the first 100 per subtask of 10_standard, so the frozen
+    # prefix subset gives the same samples (byte-identical images to the
+    # standard arm) and the no-think arm is the matching rows of campaign 19.
+    # Per-family thinking settings mirror the 4B think jobs (InternVL: vllm +
+    # internvl_r1_v1, no HF parity, exactly as its 4B sibling ran).
+    for m in MODELS_LARGE:
+        batches[f"large_think_{m.short}"] = []
+        for diff in STANDARD_DIFFICULTIES:
+            env = _standard_env(THINK_ABLATION_N, CHUNK_THINK_LARGE)
+            env["DIFFICULTY"] = diff
+            env.pop("DIFFICULTY_OVERRIDES", None)
+            env["THINKING"] = "1"
+            env["MODEL_PRETRAINED"] = m.pretrained
+            env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_first100.sha256"
+            if m.short.startswith("internvl"):
+                env["INTERNVL_R1_VARIANT"] = "internvl_r1_v1"
+            frozen = dict(dataset_dir=f"./frozen_datasets/10_standard_{diff}_first100",
+                          result_paths=('"logs/${JOB_NAME}"',))
+            name = f"graph_bench_large_think_{diff}_{m.short}"
+            _write_conf(name=name,
+                        description=f"Thinking arm (first 100/task of frozen 10_standard {diff}) for {m.pretrained}",
+                        env=env, **frozen)
+            batches[f"large_think_{m.short}"].append(name)
+            if diff == "hard":
+                smoke = f"graph_bench_large_thinksmoke_hard_{m.short}"
+                _write_conf(name=smoke, description=f"Smoke (LMMS_LIMIT=5/task/chunk) of {name}",
+                            env={**env, "LMMS_LIMIT": "5"}, **frozen)
+                batches[f"large_thinksmoke_{m.short}"] = [smoke]
+
+    batches["large_think_all"] = [n for m in MODELS_LARGE for n in batches[f"large_think_{m.short}"]]
+
+    # --- Rebuttal round 2: Qwen3.5-4B and -27B, both arms, first 100/task ------
+    # P1 (22): adjacency list + the question's endpoints in text. adjpts =
+    # disguise prompts with the endpoints sentence (only conn/sp have one);
+    # adjfull = the 4B thinkadj prompts as-is, both surfaces (27B only: the 4B
+    # already ran them). P2 (23): the main experiment with no image sent.
+    # The 4B runs one job per RTX 5090: GPU0 jobs in c2d_large, GPU1 jobs in
+    # c2d_gpu1 (a separate checkout), pinned via CUDA_VISIBLE_DEVICES.
+    qwen4b = next(m for m in MODELS_4B if m.short == "qwen35_4b")
+    qwen27b = next(m for m in MODELS_LARGE if m.short == "qwen35_27b")
+    families = [  # name prefix, dataset suffix, extra env, models
+        ("adjpts", "_first100_adjpts", {"TASKS": "directed_connectivity shortest_path",
+                                        "TASK_VARIANTS": "disguise", "INCLUDE_ADJ_MATRIX": "1"},
+         [qwen4b, qwen27b]),
+        ("adjfull", "_first100_adj", {"INCLUDE_ADJ_MATRIX": "1"}, [qwen27b]),
+        ("noimg", "_first100", {"NO_IMAGE": "1"}, [qwen4b, qwen27b]),
+    ]
+    reb = {"4b": [], "27b": []}
+    for prefix, suffix, extra, models in families:
+        for m in models:
+            for thinking in ("0", "1"):
+                arm = "think" if thinking == "1" else "nothink"
+                for diff in STANDARD_DIFFICULTIES:
+                    env = _standard_env(THINK_ABLATION_N, CHUNK_THINK_LARGE)
+                    env["DIFFICULTY"] = diff
+                    env.pop("DIFFICULTY_OVERRIDES", None)
+                    env["THINKING"] = thinking
+                    env["MODEL_PRETRAINED"] = m.pretrained
+                    env.update(extra)
+                    env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}{suffix}.sha256"
+                    tier = "27b" if m is qwen27b else "4b"
+                    if tier == "4b":
+                        # One job per 32 GiB card: the VM-sized max_num_seqs=6 would
+                        # leave most of it idle (scheduling only; same model config).
+                        env["VLLM_MAX_NUM_SEQS_OVERRIDE"] = "64"
+                    name = f"graph_bench_{prefix}_{arm}_{diff}_{m.short}"
+                    reb[tier].append((name, env, diff))
+                    _write_conf(name=name, description=f"Rebuttal {prefix} ({arm}, {diff}) for {m.pretrained}",
+                                env=env, dataset_dir=f"./frozen_datasets/10_standard_{diff}{suffix}",
+                                result_paths=('"logs/${JOB_NAME}"',))
+    # GPU split for the 4B: alternate jobs (think and no-think interleave) and
+    # rewrite each conf with its card pinned.
+    for gpu in ("0", "1"):
+        batches[f"rebuttal_4b_gpu{gpu}"] = []
+    seen = {"0": 0, "1": 0}
+    for name, env, diff in reb["4b"]:
+        arm = env["THINKING"]
+        gpu = str(seen[arm] % 2)
+        seen[arm] += 1
+        env = {**env, "CUDA_VISIBLE_DEVICES": gpu}
+        _write_conf(name=name, description=f"Rebuttal job on GPU {gpu}",
+                    env=env, dataset_dir=f"./frozen_datasets/10_standard_{diff}"
+                    + next(s for p, s, _, _ in families if name.startswith(f"graph_bench_{p}_")),
+                    result_paths=('"logs/${JOB_NAME}"',))
+        batches[f"rebuttal_4b_gpu{gpu}"].append(name)
+    # 27B: thinking first in priority order (no-think collapses to constant
+    # answers on the disguise), the no-think jobs only if time remains.
+    batches["rebuttal_27b"] = ([n for n, e, _ in reb["27b"] if e["THINKING"] == "1"]
+                               + [n for n, e, _ in reb["27b"] if e["THINKING"] == "0"])
+
+    # P3 (24): the conn and coloring disguise re-rendered at 2x (same instances,
+    # frozen originals reused for Pair). The 4B runs on GPU0 of c2d_large.
+    hires = {"4b": [], "27b": []}
+    for m in (qwen4b, qwen27b):
+        tier = "27b" if m is qwen27b else "4b"
+        for thinking in ("1", "0"):
+            arm = "think" if thinking == "1" else "nothink"
+            for diff in STANDARD_DIFFICULTIES:
+                env = _standard_env(THINK_ABLATION_N, CHUNK_THINK_LARGE)
+                env["DIFFICULTY"] = diff
+                env.pop("DIFFICULTY_OVERRIDES", None)
+                env["THINKING"] = thinking
+                env["MODEL_PRETRAINED"] = m.pretrained
+                env.update({"TASKS": "directed_connectivity coloring", "TASK_VARIANTS": "disguise"})
+                env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_first100_hires2x.sha256"
+                if tier == "4b":
+                    env.update({"VLLM_MAX_NUM_SEQS_OVERRIDE": "64", "CUDA_VISIBLE_DEVICES": "0"})
+                name = f"graph_bench_hires_{arm}_{diff}_{m.short}"
+                hires[tier].append(name)
+                _write_conf(name=name, description=f"Rebuttal hires2x ({arm}, {diff}) for {m.pretrained}",
+                            env=env, dataset_dir=f"./frozen_datasets/10_standard_{diff}_first100_hires2x",
+                            result_paths=('"logs/${JOB_NAME}"',))
+    # Thinking first: the no-think disguise collapses to constant answers.
+    batches["rebuttal_hires_4b_think_gpu0"] = [n for n in hires["4b"] if "_think_" in n]
+    batches["rebuttal_hires_27b"] = hires["27b"]
+
+    # Muse-Glimmer-30B (campaign 20): same frozen inputs, but its arch needs a
+    # newer vllm, so it lives in a separate venv (profile c2d_muse) whose setup
+    # installs with the override instead of the uv.lock `uv sync`.
+    muse_setup = f"uv pip install -e . --override {_MUSE_OVERRIDE}"
+    batches["muse_standard"] = []
+    for diff in STANDARD_DIFFICULTIES:
+        env = _standard_env(STANDARD_DIFF_N, CHUNK_STANDARD)
+        env["DIFFICULTY"] = diff
+        env.pop("DIFFICULTY_OVERRIDES", None)
+        env["MODEL_PRETRAINED"] = MODEL_MUSE.pretrained
+        env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}.sha256"
+        frozen = dict(dataset_dir=f"./frozen_datasets/10_standard_{diff}",
+                      result_paths=('"logs/${JOB_NAME}"',), setup_cmd=muse_setup)
+        name = f"graph_bench_muse_standard_{diff}_{MODEL_MUSE.short}"
+        _write_conf(
+            name=name,
+            description=f"Rebuttal standard run (frozen 10_standard {diff} inputs) for {MODEL_MUSE.pretrained}",
+            env=env, **frozen,
+        )
+        batches["muse_standard"].append(name)
+        if diff == "hard":
+            smoke = f"graph_bench_muse_smoke_hard_{MODEL_MUSE.short}"
+            _write_conf(name=smoke, description=f"Smoke (LMMS_LIMIT=10/task/chunk) of {name}",
+                        env={**env, "LMMS_LIMIT": "10"}, **frozen)
+            batches["muse_smoke"] = [smoke]
+
+    # Muse thinking arm (campaign 21, beside the rest of the ~30B panel): same
+    # first-100 instances, run from the Muse venv; smoke first in the queue.
+    batches["muse_think"] = []
+    for diff in STANDARD_DIFFICULTIES:
+        env = _standard_env(THINK_ABLATION_N, CHUNK_THINK_LARGE)
+        env["DIFFICULTY"] = diff
+        env.pop("DIFFICULTY_OVERRIDES", None)
+        env["THINKING"] = "1"
+        env["MODEL_PRETRAINED"] = MODEL_MUSE.pretrained
+        env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_first100.sha256"
+        frozen = dict(dataset_dir=f"./frozen_datasets/10_standard_{diff}_first100",
+                      result_paths=('"logs/${JOB_NAME}"',), setup_cmd=muse_setup)
+        name = f"graph_bench_large_think_{diff}_{MODEL_MUSE.short}"
+        _write_conf(name=name,
+                    description=f"Thinking arm (first 100/task of frozen 10_standard {diff}) for {MODEL_MUSE.pretrained}",
+                    env=env, **frozen)
+        batches["muse_think"].append(name)
+        if diff == "hard":
+            smoke = f"graph_bench_large_thinksmoke_hard_{MODEL_MUSE.short}"
+            _write_conf(name=smoke, description=f"Smoke (LMMS_LIMIT=5/task/chunk) of {name}",
+                        env={**env, "LMMS_LIMIT": "5"}, **frozen)
+            batches["muse_think"].insert(0, smoke)
+
     # The whole campaign as one on-box queue (run_batch_vm.sh), InternVL last.
     batches["large_all"] = [n for m in MODELS_LARGE for n in batches[f"large_standard_{m.short}"]]
     batches["large_all"] += batches["large_bridge_internvl35_4b"]

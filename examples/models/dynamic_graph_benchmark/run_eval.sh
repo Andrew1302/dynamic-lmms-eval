@@ -85,9 +85,14 @@ set -euo pipefail
 # IndexError on an empty filtered split). Requesting only the direct+disguise
 # subtasks for the tasks actually present avoids that and is equivalent to the
 # group when all three tasks are selected.
+# TASK_VARIANTS narrows the surfaces (e.g. "disguise" when only the disguise
+# prompts differ from an earlier run).
+: "${TASK_VARIANTS:=direct disguise}"
 _lmms_tasks=()
 for _t in $TASKS; do
-    _lmms_tasks+=("dynamic_graph_benchmark_${_t}_direct" "dynamic_graph_benchmark_${_t}_disguise")
+    for _v in $TASK_VARIANTS; do
+        _lmms_tasks+=("dynamic_graph_benchmark_${_t}_${_v}")
+    done
 done
 LMMS_TASKS="$(IFS=,; echo "${_lmms_tasks[*]}")"
 
@@ -101,7 +106,7 @@ case "$MODEL_PRETRAINED" in
     *LLaVA-OneVision-1.5*)        MODEL_NAME="llava_onevision1_5" ;;
     *MiniCPM-V*)                  MODEL_NAME="minicpm_v" ;;
     *Llama-3.2-*-Vision*|*llama-3.2-*-vision*) MODEL_NAME="llama_vision" ;;
-    *Qwen3.5*|*gemma-4*)          MODEL_NAME="vllm" ;;
+    *Qwen3.5*|*gemma-4*|*Muse-Glimmer*) MODEL_NAME="vllm" ;;
     *)
         echo "Unknown model family for MODEL_PRETRAINED=$MODEL_PRETRAINED" >&2
         echo "Set MODEL_NAME explicitly to override." >&2
@@ -177,6 +182,17 @@ case "$MODEL_PRETRAINED" in
         export FP8_KEEP_BF16_PATTERNS="vision_tower.,embed_vision."
         export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
         ;;
+    *Muse-Glimmer*)
+        # Needs vllm >= 0.28 (MuseGlimmer arch), so it runs from its own venv on
+        # c2d (profile c2d_muse). fp8 LM as for the rest of the ~30B panel; the
+        # ViT linears are vllm LinearBase and would be quantized without this.
+        # The think arm gets Qwen's 20480 window (13312 generated + the prompt).
+        VLLM_MAX_MODEL_LEN=16384
+        [ "$THINKING" = "1" ] && VLLM_MAX_MODEL_LEN=20480
+        VLLM_QUANT=",quantization=fp8"
+        export FP8_KEEP_BF16_PATTERNS="vision_encoder.,vision_adapter.,vision_projection"
+        export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+        ;;
     *InternVL3*|*internvl3*)
         # InternVL3.5-4B via vllm, fp8-quantized. In bf16 the 8.88 GiB weights
         # left only a ~9k-token window on the 12 GiB card, which truncated the
@@ -243,10 +259,14 @@ esac
 # TP; its fixed per-image token budget keeps prompts short. Qwen's native-res
 # shortest-path maps run ~6k tokens, so the default 8k prefill budget fits ~1;
 # InternVL's <=7 tiles stay ~1.4k, and a 32k profile batch OOMs the 38B.
+# The thinking arm is decode-bound: there the 32k profile batch only steals KV
+# (Qwen-27B: 7k tokens left; Gemma-31B: ~1 sequence), so it keeps the default.
+VLLM_PREFILL_ARG=",max_num_batched_tokens=32768"
+[ "$THINKING" = "1" ] && VLLM_PREFILL_ARG=""
 VLLM_SPLIT_ARG=""
 case "$MODEL_PRETRAINED" in
-    *Qwen3.5-27B*) VLLM_SPLIT_ARG=",pipeline_parallel_size=2,max_num_batched_tokens=32768" ;;
-    *gemma-4-31B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2,max_num_batched_tokens=32768" ;;
+    *Qwen3.5-27B*|*Muse-Glimmer*) VLLM_SPLIT_ARG=",pipeline_parallel_size=2${VLLM_PREFILL_ARG}" ;;
+    *gemma-4-31B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2${VLLM_PREFILL_ARG}" ;;
     # Under PP vllm replicates the 6B bf16 InternViT (~11 GB) on every stage,
     # which no longer fits; TP shards it across the cards.
     *InternVL3_5-38B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2" ;;
@@ -255,10 +275,17 @@ if [ -n "$VLLM_SPLIT_ARG" ]; then
     VLLM_GPU_UTIL=0.90
     VLLM_MAX_NUM_SEQS=128
 fi
-# The TP-sharded 38B leaves ~1 GiB for KV at 0.90; its prompts are <=7 tiles
-# (~1.9k tokens) + a 64-token answer, so a 4k window loses nothing.
+# The TP-sharded 38B leaves ~1 GiB for KV at 0.90; no-think prompts are <=7
+# tiles (~1.9k tokens) + a 64-token answer, so a 4k window loses nothing there.
+# Its thinking arm needs the 20k window, whose bf16 KV (2.5 GiB/seq) no longer
+# fits next to the weights, so that arm alone stores KV in fp8.
+VLLM_KV_ARG=""
 case "$MODEL_PRETRAINED" in
-    *InternVL3_5-38B*) VLLM_GPU_UTIL=0.95; VLLM_MAX_MODEL_LEN=4096 ;;
+    *InternVL3_5-38B*)
+        VLLM_GPU_UTIL=0.95
+        [ "$THINKING" = "0" ] && VLLM_MAX_MODEL_LEN=4096
+        [ "$THINKING" = "1" ] && VLLM_GPU_UTIL=0.97 && VLLM_KV_ARG=",kv_cache_dtype=fp8"
+        ;;
 esac
 
 # Large-GPU overrides. On the 12 GiB VMs these env vars are unset, so the
@@ -277,7 +304,7 @@ VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS_OVERRIDE:-$VLLM_MAX_NUM_SEQS}"
 # reads the reasoning. Only needed for Gemma's thinking arm.
 VLLM_SKIP_SPECIAL=""
 case "$MODEL_PRETRAINED" in
-    *gemma-4-E2B*|*gemma-4-e2b*)
+    *gemma-4-E2B*|*gemma-4-e2b*|*gemma-4-31B*)
         [ "$THINKING" = "1" ] && VLLM_SKIP_SPECIAL=",skip_special_tokens=False" ;;
 esac
 
@@ -287,10 +314,10 @@ esac
 # Coerce a concise answer with a directive appended to the user turn — only Qwen,
 # only no-think (the think arm must stay free to reason). reasoning_prompt lands
 # the directive at the end of the user message; the wrapper turns \n into newlines.
-# Gemma-4-31B shows the same failure on shortest path (E2B answered tersely).
+# Gemma-4-31B and Muse-Glimmer show the same failure on shortest path (E2B answered tersely).
 VLLM_TERSE=""
 case "$MODEL_PRETRAINED" in
-    *Qwen3.5*|*gemma-4-31B*)
+    *Qwen3.5*|*gemma-4-31B*|*Muse-Glimmer*)
         [ "$THINKING" = "0" ] && VLLM_TERSE=',reasoning_prompt=\n\nReply with only the final answer and nothing else. No reasoning or explanation.' ;;
 esac
 
@@ -328,12 +355,26 @@ case "$MODEL_PRETRAINED" in
         [ "${INTERNVL_HF_PARITY:-0}" = "1" ] && VLLM_MODEL_THINK=',system_prompt=internvl_hf_default,hf_overrides={"max_dynamic_patch":6}'
         [ "$THINKING" = "1" ] && VLLM_MODEL_THINK=",system_prompt=${INTERNVL_R1_VARIANT:-internvl_r1}${VLLM_REASONING}"
         ;;
+    *Muse-Glimmer*)
+        # No off switch for its reasoning: the template always asks for a
+        # strength and the model picks a channel. The answer-channel template
+        # opens to=user directly (no-think); the date is pinned so the
+        # template's strftime_now does not change the prompt from day to day.
+        # Think arm: the official template at the model card's strength for
+        # complex problems; special tokens are kept so the task yaml's
+        # reasoning_tags can strip the to=self channel and the answer header.
+        if [ "$THINKING" = "1" ]; then
+            VLLM_MODEL_THINK=',chat_template_kwargs={"reasoning_strength":"high","current_date":"2026-01-04"},skip_special_tokens=False'
+        else
+            VLLM_MODEL_THINK=',chat_template=examples/models/dynamic_graph_benchmark/chat_templates/muse_glimmer_answer_channel.jinja,chat_template_kwargs={"reasoning_strength":"low","current_date":"2026-01-04"}'"${VLLM_TERSE}"
+        fi
+        ;;
     *)
         VLLM_MODEL_THINK="${VLLM_THINK}${VLLM_SKIP_SPECIAL}${VLLM_TERSE}${VLLM_REASONING}"
         ;;
 esac
 
-VLLM_DEFAULT_ARGS="model=$MODEL_PRETRAINED,gpu_memory_utilization=$VLLM_GPU_UTIL,max_model_len=$VLLM_MAX_MODEL_LEN,max_num_seqs=$VLLM_MAX_NUM_SEQS,enforce_eager=True,dtype=bfloat16,trust_remote_code=True,limit_mm_per_prompt={\"image\":1}${VLLM_MODEL_THINK}${VLLM_QUANT}${VLLM_SPLIT_ARG}"
+VLLM_DEFAULT_ARGS="model=$MODEL_PRETRAINED,gpu_memory_utilization=$VLLM_GPU_UTIL,max_model_len=$VLLM_MAX_MODEL_LEN,max_num_seqs=$VLLM_MAX_NUM_SEQS,enforce_eager=True,dtype=bfloat16,trust_remote_code=True,limit_mm_per_prompt={\"image\":1}${VLLM_MODEL_THINK}${VLLM_QUANT}${VLLM_SPLIT_ARG}${VLLM_KV_ARG}"
 case "$MODEL_NAME" in
     vllm|vllm_chat)
         : "${MODEL_ARGS:=$VLLM_DEFAULT_ARGS}" ;;
@@ -510,13 +551,16 @@ if [ "$THINKING" = "1" ]; then
         # ~14% hit the 4096 cap. Its sliding-window attention makes a wider
         # window cheap, so give it the same 12288 budget as InternVL (fits the
         # 16384 window with ~4k prompt headroom) to capture the reasoning tail.
-        *gemma-4-E2B*|*gemma-4-e2b*) THINK_MAXTOK=12288 ;;
+        *gemma-4-E2B*|*gemma-4-e2b*|*gemma-4-31B*) THINK_MAXTOK=12288 ;;
         # Qwen3.5 over-deliberates hardest (~40% truncated even at 12288). Use
         # vllm's NATIVE thinking-token budget to force-close </think> at 12288
         # thinking tokens, then ANSWER_BUDGET (1024) more for the answer, so the
         # answer is never lost. Total max_new_tokens = 12288 + 1024 = 13312, which
         # fits the widened 20480 window. Needs reasoning_parser (set above).
         *Qwen3.5*) THINK_TOKEN_BUDGET=12288; THINK_MAXTOK=$((12288 + ANSWER_BUDGET)) ;;
+        # Muse's channels are text-delimited (no start/end token pair), so vllm's
+        # budget cannot force-close; it gets Qwen's total as a plain cap instead.
+        *Muse-Glimmer*) THINK_MAXTOK=$((12288 + ANSWER_BUDGET)) ;;
     esac
     _GEN="max_new_tokens=$THINK_MAXTOK,temperature=0.6,do_sample=true"
     [ -n "$THINK_TOKEN_BUDGET" ] && _GEN="$_GEN,thinking_token_budget=$THINK_TOKEN_BUDGET"
@@ -527,7 +571,7 @@ else
     # truncates. Other models keep the task-yaml default (their no-think numbers
     # already landed at 64).
     case "$MODEL_PRETRAINED" in
-        *Qwen3.5*|*gemma-4-31B*) EXTRA_LMMS_ARGS+=(--gen_kwargs "max_new_tokens=$ANSWER_BUDGET") ;;
+        *Qwen3.5*|*gemma-4-31B*|*Muse-Glimmer*) EXTRA_LMMS_ARGS+=(--gen_kwargs "max_new_tokens=$ANSWER_BUDGET") ;;
     esac
 fi
 
