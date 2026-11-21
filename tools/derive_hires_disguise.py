@@ -6,6 +6,11 @@ Each instance's graph is regenerated with its stored seed, its gold re-solved, a
 1x redraw compared with the frozen image, so the only change is resolution.
 
 usage: python tools/derive_hires_disguise.py <src_dataset_dir> <out_dir> --scale 2 --chunk-size 200
+       [--tasks directed_connectivity] [--only-tasks] [--label-style letters] [--node-color '#F1948A']
+       [--node-count-from-row]
+--tasks picks the disguises to re-render; --only-tasks drops every other task's rows.
+--label-style / --node-color set the RenderConfig the source dataset was drawn with;
+--node-count-from-row regenerates each graph at its stored n_vertices (sweep datasets).
 """
 
 import argparse
@@ -29,7 +34,7 @@ _spec.loader.exec_module(_prepare)  # also puts dynamic-dataset on sys.path
 from src.benchmark import get_all_tasks  # noqa: E402
 from src.benchmark.rendering import RenderConfig  # noqa: E402
 
-TASKS = ("directed_connectivity", "coloring")
+RENDERABLE = ("directed_connectivity", "coloring")
 _MAP_DPI = 150  # dpi the planar-map renderer saves at
 
 _savefig = matplotlib.figure.Figure.savefig
@@ -63,21 +68,28 @@ def main() -> None:
     p.add_argument("out")
     p.add_argument("--scale", type=int, required=True)
     p.add_argument("--chunk-size", type=int, required=True)
+    p.add_argument("--tasks", nargs="+", choices=RENDERABLE, default=list(RENDERABLE))
+    p.add_argument("--only-tasks", action="store_true")
+    p.add_argument("--label-style", default="numeric")
+    p.add_argument("--node-color", default=RenderConfig().node_color)
+    p.add_argument("--node-count-from-row", action="store_true")
     args = p.parse_args()
 
     tasks = get_all_tasks()
+    cfg = RenderConfig(label_style=args.label_style, node_color=args.node_color)
     report = {"rows": 0, "max_abs_1x": 0, "px_over_32_1x": 0}
 
     def rewrite(row):
-        if row["variant"] != "disguise" or row["task"] not in TASKS:
+        if row["variant"] != "disguise" or row["task"] not in args.tasks:
             return {"image": row["image"]}
         t = tasks[row["task"]]()
         i = int(row["id"].rsplit("_", 1)[1])
         extra = {"target_chromatic": 2 + i % 3} if row["task"] == "coloring" else {}
-        G = t.sample_graph(np.random.default_rng(int(row["seed"])), row["difficulty"], node_count=None, **extra)
+        node_count = int(row["n_vertices"]) if args.node_count_from_row else None
+        G = t.sample_graph(np.random.default_rng(int(row["seed"])), row["difficulty"], node_count=node_count, **extra)
         if t.solve(G) != row["answer"]:
             sys.exit(f"{row['id']}: regenerated gold {t.solve(G)} != stored {row['answer']}")
-        obj = t.disguise(G, int(row["seed"]), RenderConfig())
+        obj = t.disguise(G, int(row["seed"]), cfg)
         frozen = np.asarray(PILImage.open(io.BytesIO(row["image"]["bytes"])).convert("RGB")).astype(int)
         redraw = np.asarray(obj.render().convert("RGB")).astype(int)
         if redraw.shape != frozen.shape:
@@ -89,6 +101,8 @@ def main() -> None:
         return {"image": {"bytes": _png(_render(row["task"], obj, args.scale)), "path": None}}
 
     raw = load_from_disk(args.src)["test"].cast_column("image", Image(decode=False))
+    if args.only_tasks:
+        raw = raw.filter(lambda r: r["task"] in args.tasks)
     out_ds = raw.map(rewrite, desc="hires").cast_column("image", Image(decode=True))
     print(f"1x redraw vs frozen over {report['rows']} disguise rows: max |diff| = {report['max_abs_1x']}, "
           f"pixels with |diff|>32 = {report['px_over_32_1x']}")
@@ -103,7 +117,7 @@ def main() -> None:
 
     before, after = png_by_id(raw), png_by_id(load_from_disk(str(out))["test"])
     changed = {k for k in before if before[k] != after[k]}
-    expected = {k for k in before if "_disguise_" in k and k.split("_disguise_")[0] in TASKS}
+    expected = {k for k in before if "_disguise_" in k and k.split("_disguise_")[0] in args.tasks}
     if changed != expected:
         sys.exit(f"changed rows {len(changed)} != expected {len(expected)}")
     print(f"{len(out_ds)} rows -> {out}; {len(changed)} disguise images re-rendered at {args.scale}x, rest unchanged")

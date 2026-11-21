@@ -1,12 +1,12 @@
-"""Cut the first N instances per subtask out of a frozen prepared dataset.
+"""Cut N consecutive instances per subtask out of a frozen prepared dataset.
 
 The thinking ablation (15_abl_think) used n=100/task, and its instances are the
 first 100 of 10_standard (prefix-stable generation). Subsetting the frozen
 10_standard copy, instead of regenerating, keeps every image byte-identical to
-what the standard arm saw. Rows keep their order, so merged doc_ids stay the
-original sample indices.
+what the standard arm saw. Rows keep their order, so a run's doc_id is the
+original sample index minus --start (0 for a prefix).
 
-usage: python tools/freeze_dataset_prefix.py <src_dataset_dir> <out_dir> --n 100 --chunk-size 200
+usage: python tools/freeze_dataset_prefix.py <src_dataset_dir> <out_dir> --n 100 --chunk-size 200 [--start 100]
 """
 
 import argparse
@@ -30,10 +30,11 @@ def main() -> None:
     p.add_argument("out")
     p.add_argument("--n", type=int, required=True)
     p.add_argument("--chunk-size", type=int, required=True)
+    p.add_argument("--start", type=int, default=0)
     args = p.parse_args()
 
     src = load_from_disk(args.src)["test"]
-    keep = [i for i, rid in enumerate(src["id"]) if int(rid.rsplit("_", 1)[1]) < args.n]
+    keep = [i for i, rid in enumerate(src["id"]) if args.start <= int(rid.rsplit("_", 1)[1]) < args.start + args.n]
     sub = src.select(keep)
 
     per_subtask = Counter(rid.rsplit("_", 1)[0] for rid in sub["id"])

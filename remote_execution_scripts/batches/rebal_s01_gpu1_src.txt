@@ -1,0 +1,3 @@
+s01gpu1/graph_bench_thinkadj500_think_cs_hard_internvl35_4b
+s01gpu1/graph_bench_thinkadj500_think_maze3x_hard_internvl35_4b
+s01gpu1/graph_bench_adjpts500_think_spfrom100_hard_internvl35_4b

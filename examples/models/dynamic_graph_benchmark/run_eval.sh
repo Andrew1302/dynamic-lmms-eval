@@ -292,10 +292,12 @@ esac
 # per-model defaults above stand. A conf (e.g. the c2d/RTX-5090 InternVL jobs)
 # may export VLLM_GPU_UTIL_OVERRIDE / VLLM_MAX_NUM_SEQS_OVERRIDE /
 # VLLM_MAX_MODEL_LEN_OVERRIDE to widen the KV cache + concurrency on a 32 GiB
-# card. Bounded on shared boxes so vllm never evicts a co-located process.
+# card, or VLLM_KV_CACHE_DTYPE_OVERRIDE (e.g. fp8) to fit more sequences.
+# Bounded on shared boxes so vllm never evicts a co-located process.
 VLLM_GPU_UTIL="${VLLM_GPU_UTIL_OVERRIDE:-$VLLM_GPU_UTIL}"
 VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN_OVERRIDE:-$VLLM_MAX_MODEL_LEN}"
 VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS_OVERRIDE:-$VLLM_MAX_NUM_SEQS}"
+[ -n "${VLLM_KV_CACHE_DTYPE_OVERRIDE:-}" ] && VLLM_KV_ARG=",kv_cache_dtype=$VLLM_KV_CACHE_DTYPE_OVERRIDE"
 
 # Gemma-4's thinking output wraps reasoning in the special tokens
 # <|channel>thought ... <channel|>. Preserve them (skip_special_tokens=False) so

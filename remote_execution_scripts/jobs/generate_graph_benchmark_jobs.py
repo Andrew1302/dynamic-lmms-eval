@@ -116,6 +116,11 @@ THINK_ABLATION_N = 100
 CHUNK_THINK = 50
 # The frozen first-100 subsets are pre-chunked at 200 rows (3 chunks per job).
 CHUNK_THINK_LARGE = 200
+# Instances 100-499 are pre-chunked at 600 rows: fewer engine restarts for the
+# decode-bound thinking arm.
+CHUNK_THINK500 = 600
+# The 3x-maze datasets hold 1000 connectivity rows per difficulty, pre-chunked at 500.
+CHUNK_MAZE3X = 500
 
 # Thinking-ablation panel — all three 4B models. Qwen3.5-4B is now included:
 # its no-think arm is coerced terse by a reasoning_prompt directive (fits the
@@ -353,6 +358,65 @@ def main() -> None:
                 batches[f"large_thinksmoke_{m.short}"] = [smoke]
 
     batches["large_think_all"] = [n for m in MODELS_LARGE for n in batches[f"large_think_{m.short}"]]
+
+    # Thinking arm completed to n=500 (campaign 25): instances 100-499 of
+    # 10_standard; 0-99 are campaign 21 and are reused. Connectivity's disguise
+    # waits on the maze-resolution decision, so connectivity runs its original
+    # surface only. Same settings as campaign 21; Muse runs from its own venv.
+    think500_parts = {"cs": {"TASKS": "coloring shortest_path"},
+                      "connorig": {"TASKS": "directed_connectivity", "TASK_VARIANTS": "direct"}}
+    for m in MODELS_LARGE + [MODEL_MUSE]:
+        batches[f"large_think500_{m.short}"] = []
+        for diff in STANDARD_DIFFICULTIES:
+            for part, extra in think500_parts.items():
+                env = _standard_env(THINK_ABLATION_N, CHUNK_THINK500)
+                env["DIFFICULTY"] = diff
+                env.pop("DIFFICULTY_OVERRIDES", None)
+                env["THINKING"] = "1"
+                env["MODEL_PRETRAINED"] = m.pretrained
+                env.update(extra)
+                env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_from100.sha256"
+                if m.short.startswith("internvl"):
+                    env["INTERNVL_R1_VARIANT"] = "internvl_r1_v1"
+                frozen = dict(dataset_dir=f"./frozen_datasets/10_standard_{diff}_from100",
+                              result_paths=('"logs/${JOB_NAME}"',))
+                if m is MODEL_MUSE:
+                    frozen["setup_cmd"] = f"uv pip install -e . --override {_MUSE_OVERRIDE}"
+                name = f"graph_bench_large_think500_{part}_{diff}_{m.short}"
+                _write_conf(name=name,
+                            description=f"Thinking arm, instances 100-499 of frozen 10_standard {diff} ({part}) for {m.pretrained}",
+                            env=env, **frozen)
+                batches[f"large_think500_{m.short}"].append(name)
+
+    # Final-paper mazes at 3x (campaign 26): the connectivity disguise of all 500
+    # instances, maze cell 18 -> 54 px, both arms, with each model's campaign
+    # 19/21 settings. The datasets hold only connectivity rows
+    # (tools/derive_hires_disguise.py --tasks directed_connectivity --only-tasks).
+    batches["maze3x_large"], batches["maze3x_muse"] = [], []
+    for thinking in ("0", "1"):
+        arm = "think" if thinking == "1" else "nothink"
+        for m in MODELS_LARGE + [MODEL_MUSE]:
+            for diff in STANDARD_DIFFICULTIES:
+                n = THINK_ABLATION_N if thinking == "1" else STANDARD_DIFF_N
+                env = _standard_env(n, CHUNK_MAZE3X)
+                env["DIFFICULTY"] = diff
+                env.pop("DIFFICULTY_OVERRIDES", None)
+                env["THINKING"] = thinking
+                env["MODEL_PRETRAINED"] = m.pretrained
+                env.update({"TASKS": "directed_connectivity", "TASK_VARIANTS": "disguise"})
+                env["FROZEN_DATASET_MANIFEST"] = f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_maze3x.sha256"
+                if m.short.startswith("internvl"):
+                    env["INTERNVL_R1_VARIANT" if thinking == "1" else "INTERNVL_HF_PARITY"] = (
+                        "internvl_r1_v1" if thinking == "1" else "1")
+                frozen = dict(dataset_dir=f"./frozen_datasets/10_standard_{diff}_maze3x",
+                              result_paths=('"logs/${JOB_NAME}"',))
+                if m is MODEL_MUSE:
+                    frozen["setup_cmd"] = f"uv pip install -e . --override {_MUSE_OVERRIDE}"
+                name = f"graph_bench_maze3x_{arm}_{diff}_{m.short}"
+                _write_conf(name=name,
+                            description=f"Maze at 3x, connectivity disguise ({arm}, {diff}, all 500) for {m.pretrained}",
+                            env=env, **frozen)
+                batches["maze3x_muse" if m is MODEL_MUSE else "maze3x_large"].append(name)
 
     # --- Rebuttal round 2: Qwen3.5-4B and -27B, both arms, first 100/task ------
     # P1 (22): adjacency list + the question's endpoints in text. adjpts =
@@ -649,6 +713,168 @@ def main() -> None:
                 bucket.append(name)
 
     batches["think_ablation"] = think_jobs + nothink_jobs
+
+    # --- Final paper, 4B panel on the 4090s (s01/s02): everything at n=500 ----
+    # Each job extends a paper campaign with that campaign's own settings
+    # (_paper_env): "think15" = the thinking ablation above (InternVL on vllm +
+    # R1 prompt), "standard10" = the standard jobs (InternVL on the HF wrapper).
+    # 27: instances 100-499 of the thinking ablation (both arms) and a re-run of
+    # its no-think 0-99 cells that ran on mixed instances (Qwen easy/medium,
+    # Gemma all). 28: connectivity disguise with the maze at 3x, all 500, for
+    # the standard run and both thinking-ablation arms. 29: no image, n=500.
+    # run_eval sizes Gemma-E2B for the 12 GiB VMs (batch 4, util 0.97). On a 4090 batch 4
+    # starves vllm, and 64 live sequences need activation headroom that 0.97 leaves out.
+    GEMMA_4090_ENV = {"BATCH_SIZE": "256", "VLLM_GPU_UTIL_OVERRIDE": "0.90",
+                      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+
+    # Connectivity's disguise lives only in 28; scheduling runs 64 sequences.
+    def _paper_env(m, kind, thinking, diff, chunk):
+        env = _standard_env(THINK_ABLATION_N if kind == "think15" else STANDARD_DIFF_N, chunk)
+        env["DIFFICULTY"] = diff
+        env.pop("DIFFICULTY_OVERRIDES", None)
+        env["MODEL_PRETRAINED"] = m.pretrained
+        env["VLLM_MAX_NUM_SEQS_OVERRIDE"] = "64"
+        if m.short == "gemma4_e2b":
+            env.update(GEMMA_4090_ENV)
+        if kind == "think15":
+            env["THINKING"] = thinking
+            if m.short == "internvl35_4b":
+                env["MODEL_NAME_OVERRIDE"] = "vllm"
+                env["INTERNVL_R1_VARIANT"] = "internvl_r1_v1"
+        return env
+
+    parts = {"cs": {"TASKS": "coloring shortest_path"},
+             "connorig": {"TASKS": "directed_connectivity", "TASK_VARIANTS": "direct"}}
+    final4b = {m.short: [] for m in MODELS_4B}
+    for m in MODELS_4B:
+        for thinking in ("1", "0"):
+            arm = "think" if thinking == "1" else "nothink"
+            for diff in STANDARD_DIFFICULTIES:
+                # 27: instances 100-499 of the thinking ablation
+                for part, extra in parts.items():
+                    env = {**_paper_env(m, "think15", thinking, diff, CHUNK_THINK500), **extra,
+                           "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_from100.sha256"}
+                    name = f"graph_bench_think500_{arm}_{part}_{diff}_{m.short}"
+                    final4b[m.short].append((name, env, f"./frozen_datasets/10_standard_{diff}_from100",
+                                             f"Thinking ablation ({arm}, {part}), instances 100-499, {diff}, {m.pretrained}"))
+                # 27: re-run of the no-think 0-99 cells that ran on mixed instances
+                if thinking == "0" and (m.short == "gemma4_e2b" or (m.short == "qwen35_4b" and diff != "hard")):
+                    for part, extra in parts.items():
+                        env = {**_paper_env(m, "think15", "0", diff, CHUNK_THINK_LARGE), **extra,
+                               "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_first100.sha256"}
+                        name = f"graph_bench_think500fix_nothink_{part}_{diff}_{m.short}"
+                        final4b[m.short].append((name, env, f"./frozen_datasets/10_standard_{diff}_first100",
+                                                 f"Thinking ablation no-think re-run on the correct 0-99 ({part}), {diff}, {m.pretrained}"))
+                # 28: maze at 3x, all 500
+                kinds = [("think15", f"think15{arm}")] + ([("standard10", "standard")] if thinking == "0" else [])
+                for kind, tag in kinds:
+                    env = {**_paper_env(m, kind, thinking, diff, CHUNK_MAZE3X),
+                           "TASKS": "directed_connectivity", "TASK_VARIANTS": "disguise",
+                           "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_maze3x.sha256"}
+                    name = f"graph_bench_maze3x4b_{tag}_{diff}_{m.short}"
+                    final4b[m.short].append((name, env, f"./frozen_datasets/10_standard_{diff}_maze3x",
+                                             f"Maze at 3x, connectivity disguise ({tag}), all 500, {diff}, {m.pretrained}"))
+                # 29: no image, n=500 (Qwen's 0-99 already ran in campaign 23)
+                for rng, suffix, chunk in (("from100", "_from100", CHUNK_THINK500), ("first100", "_first100", CHUNK_THINK_LARGE)):
+                    if rng == "first100" and m.short == "qwen35_4b":
+                        continue
+                    env = {**_paper_env(m, "think15", thinking, diff, chunk), "NO_IMAGE": "1",
+                           "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}{suffix}.sha256"}
+                    name = f"graph_bench_noimg500_{arm}_{rng}_{diff}_{m.short}"
+                    final4b[m.short].append((name, env, f"./frozen_datasets/10_standard_{diff}{suffix}",
+                                             f"No image ({arm}), instances {rng}, {diff}, {m.pretrained}"))
+    # Two jobs at a time per box, one per RTX 4090 (each GPU has its own
+    # checkout, profile c2d_s0X / c2d_s0X_gpu1); a model's jobs alternate cards.
+    # s02 runs Qwen then Gemma; s01 runs InternVL.
+    # After the 2026-11-19 outage Gemma's remaining main jobs moved to s02 with
+    # its ablations, leaving s01 to InternVL.
+    boxes = {"s02": ["qwen35_4b", "gemma4_e2b"], "s01": ["internvl35_4b"]}
+    for box, shorts in boxes.items():
+        for gpu in ("0", "1"):
+            batches[f"final4b_{box}_gpu{gpu}"] = []
+        for short in shorts:
+            for k, (name, env, ddir, desc) in enumerate(final4b[short]):
+                gpu = str(k % 2)
+                _write_conf(name=name, description=f"{desc} (GPU {gpu})", env={**env, "CUDA_VISIBLE_DEVICES": gpu},
+                            dataset_dir=ddir, result_paths=('"logs/${JOB_NAME}"',))
+                batches[f"final4b_{box}_gpu{gpu}"].append(name)
+
+    # --- Final paper, the remaining 4B ablations at n=500 (campaigns 30-35) ---
+    # Inputs from tools/build_final_datasets.sh: instances 100-499 of each
+    # ablation (0-99 already ran) and the connectivity disguise of all 500 at 3x.
+    # 30/31/32 = adjacency list / label styles / node colour with the standard
+    # settings, 33/34 = adjacency list (+ endpoints sentence) with the thinking-
+    # ablation settings, 35 = the size sweeps' mazes at 3x. Queued after final4b.
+    abl = {m.short: [] for m in MODELS_4B}
+
+    def _abl_job(m, name, env, ddir, desc):
+        abl[m.short].append((name, env, ddir, desc))
+
+    def _cells(m, prefix, kind, thinking, diff, knobs, rest_ds, maze_ds, arm_tag):
+        for part, extra in parts.items():
+            env = {**_paper_env(m, kind, thinking, diff, CHUNK_THINK500), **knobs, **extra,
+                   "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_{rest_ds}.sha256"}
+            _abl_job(m, f"graph_bench_{prefix}_{arm_tag}_{part}_{diff}_{m.short}", env,
+                     f"./frozen_datasets/10_standard_{diff}_{rest_ds}",
+                     f"{prefix} ({arm_tag}, {part}), instances 100-499, {diff}, {m.pretrained}")
+        env = {**_paper_env(m, kind, thinking, diff, CHUNK_MAZE3X), **knobs,
+               "TASKS": "directed_connectivity", "TASK_VARIANTS": "disguise",
+               "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_{maze_ds}.sha256"}
+        _abl_job(m, f"graph_bench_{prefix}_{arm_tag}_maze3x_{diff}_{m.short}", env,
+                 f"./frozen_datasets/10_standard_{diff}_{maze_ds}",
+                 f"{prefix} ({arm_tag}), connectivity disguise at 3x, all 500, {diff}, {m.pretrained}")
+
+    for m in MODELS_4B:
+        for diff in STANDARD_DIFFICULTIES:
+            _cells(m, "adjlist500", "standard10", "0", diff, {"INCLUDE_ADJ_MATRIX": "1"}, "from100_adj", "maze3x_adj", "nothink")
+            for style in ("letters", "none"):
+                _cells(m, f"labels500{style}", "standard10", "0", diff, {"LABEL_STYLE": style},
+                       f"from100_{style}", f"maze3x_{style}", "nothink")
+            _cells(m, "color500", "standard10", "0", diff, {"NODE_COLOR": "#F1948A"}, "from100_color", "maze3x", "nothink")
+            for thinking in ("1", "0"):
+                arm = "think" if thinking == "1" else "nothink"
+                _cells(m, "thinkadj500", "think15", thinking, diff, {"INCLUDE_ADJ_MATRIX": "1"},
+                       "from100_adj", "maze3x_adj", arm)
+                # 34: endpoints sentence, disguise only: maze at 3x for all 500,
+                # shortest path 100-499 (+ 0-99 for the models that never ran it).
+                knobs = {"INCLUDE_ADJ_MATRIX": "1", "TASK_VARIANTS": "disguise"}
+                env = {**_paper_env(m, "think15", thinking, diff, CHUNK_MAZE3X), **knobs,
+                       "TASKS": "directed_connectivity",
+                       "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_maze3x_adjpts.sha256"}
+                _abl_job(m, f"graph_bench_adjpts500_{arm}_maze3x_{diff}_{m.short}", env,
+                         f"./frozen_datasets/10_standard_{diff}_maze3x_adjpts",
+                         f"adjpts500 ({arm}), maze at 3x, all 500, {diff}, {m.pretrained}")
+                for rng, chunk in (("from100", CHUNK_THINK500), ("first100", CHUNK_THINK_LARGE)):
+                    if rng == "first100" and m.short == "qwen35_4b":
+                        continue
+                    env = {**_paper_env(m, "think15", thinking, diff, chunk), **knobs, "TASKS": "shortest_path",
+                           "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/10_standard_{diff}_{rng}_adjpts.sha256"}
+                    _abl_job(m, f"graph_bench_adjpts500_{arm}_sp{rng}_{diff}_{m.short}", env,
+                             f"./frozen_datasets/10_standard_{diff}_{rng}_adjpts",
+                             f"adjpts500 ({arm}), shortest path, instances {rng}, {diff}, {m.pretrained}")
+        for axis, values, spv in (("edges", SWEEP_EDGE_VALUES, SWEEP_EDGE_SPV), ("nodes", SWEEP_NODE_VALUES, SWEEP_NODE_SPV)):
+            env = _standard_env(ABLATION_N, CHUNK_MAZE3X)
+            env.pop("DIFFICULTY_OVERRIDES", None)
+            env.update({"MODEL_PRETRAINED": m.pretrained, "CONSTRAINT": axis, "CONSTRAINT_VALUES": values,
+                        "SAMPLES_PER_VALUE": str(spv), "TASKS": "directed_connectivity", "TASK_VARIANTS": "disguise",
+                        "VLLM_MAX_NUM_SEQS_OVERRIDE": "64",
+                        "FROZEN_DATASET_MANIFEST": f"{_FROZEN_MANIFEST_DIR}/sweep_{axis}_maze3x.sha256"})
+            if m.short == "gemma4_e2b":
+                env.update(GEMMA_4090_ENV)
+            _abl_job(m, f"graph_bench_sweep500_{axis}_maze3x_{m.short}", env, f"./frozen_datasets/sweep_{axis}_maze3x",
+                     f"Size sweep ({axis}), connectivity disguise at 3x, {spv}/value, {m.pretrained}")
+
+    # s02 finishes Qwen first, so it also takes Gemma's ablations; s01 keeps InternVL's.
+    abl_boxes = {"s02": ["qwen35_4b", "gemma4_e2b"], "s01": ["internvl35_4b"]}
+    for box, shorts in abl_boxes.items():
+        for gpu in ("0", "1"):
+            batches[f"final4b_abl_{box}_gpu{gpu}"] = []
+        for short in shorts:
+            for k, (name, env, ddir, desc) in enumerate(abl[short]):
+                gpu = str(k % 2)
+                _write_conf(name=name, description=f"{desc} (GPU {gpu})", env={**env, "CUDA_VISIBLE_DEVICES": gpu},
+                            dataset_dir=ddir, result_paths=('"logs/${JOB_NAME}"',))
+                batches[f"final4b_abl_{box}_gpu{gpu}"].append(name)
     # Split across the two eval VMs. Interleave *within* each arm so vm02 and
     # vm03 each get ~half the (slow) think jobs and ~half the no-think jobs —
     # balance by cost, not job count.
