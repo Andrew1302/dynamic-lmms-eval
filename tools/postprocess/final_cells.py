@@ -29,6 +29,17 @@ DIFFS = ["easy", "medium", "hard"]
 TASKS = ["coloring", "connectivity", "shortest_path"]
 SURFACES = ["original", "disguise"]
 
+# Gemma-4-E2B's no-think cells read their 36_gemma_terse reruns (terse-answer directive, 1024
+# tokens) instead of the original leaves, whose shortest-path answers hit the 64-token cap.
+GEMMA_TERSE = True
+TERSE_CAMPAIGN = "36_gemma_terse"
+
+
+def _terse(model: str, arm: str, sources: tuple) -> tuple:
+    if not (GEMMA_TERSE and model == "gemma" and arm != "think"):
+        return sources
+    return tuple((TERSE_CAMPAIGN, f"{camp}__{leaf}", off) for camp, leaf, off in sources)
+
 CO, CD = "coloring/original", "coloring/disguise"
 NO, ND = "connectivity/original", "connectivity/disguise"
 SO, SD = "shortest_path/original", "shortest_path/disguise"
@@ -69,7 +80,7 @@ def cells() -> list[Cell]:
     out: list[Cell] = []
 
     def add(e, m, a, ts, d, *src):
-        out.append(Cell(e, m, a, ts, d, tuple(src)))
+        out.append(Cell(e, m, a, ts, d, _terse(m, a, tuple(src))))
 
     for d in DIFFS:
         for m in SMALL:
@@ -117,7 +128,7 @@ SWEEP_AXES = {"edges": 700, "nodes": 1200}  # rows per task/surface: 100 per swe
 
 def sweep_sources(model: str, axis: str, ts: str) -> tuple[str, str]:
     """Size sweeps keep 100 instances per value; only the connectivity maze is redrawn at 3x."""
-    return ("35_sweep3x_4b" if ts == ND else "11_sweep_size", f"{model}_{axis}")
+    return _terse(model, "-", (("35_sweep3x_4b" if ts == ND else "11_sweep_size", f"{model}_{axis}", 0),))[0][:2]
 
 
 def read_leaf(campaign: str, ts: str, leaf: str) -> list[dict]:

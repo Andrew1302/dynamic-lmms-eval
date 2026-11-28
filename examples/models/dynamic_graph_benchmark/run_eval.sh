@@ -316,10 +316,11 @@ esac
 # Coerce a concise answer with a directive appended to the user turn — only Qwen,
 # only no-think (the think arm must stay free to reason). reasoning_prompt lands
 # the directive at the end of the user message; the wrapper turns \n into newlines.
-# Gemma-4-31B and Muse-Glimmer show the same failure on shortest path (E2B answered tersely).
+# Gemma-4-31B, Muse-Glimmer and Gemma-4-E2B show the same failure on shortest path (E2B's
+# worked solutions hit the 64-token cap before any number in ~77% of answers).
 VLLM_TERSE=""
 case "$MODEL_PRETRAINED" in
-    *Qwen3.5*|*gemma-4-31B*|*Muse-Glimmer*)
+    *Qwen3.5*|*gemma-4-31B*|*gemma-4-E2B*|*gemma-4-e2b*|*Muse-Glimmer*)
         [ "$THINKING" = "0" ] && VLLM_TERSE=',reasoning_prompt=\n\nReply with only the final answer and nothing else. No reasoning or explanation.' ;;
 esac
 
@@ -573,7 +574,7 @@ else
     # truncates. Other models keep the task-yaml default (their no-think numbers
     # already landed at 64).
     case "$MODEL_PRETRAINED" in
-        *Qwen3.5*|*gemma-4-31B*|*Muse-Glimmer*) EXTRA_LMMS_ARGS+=(--gen_kwargs "max_new_tokens=$ANSWER_BUDGET") ;;
+        *Qwen3.5*|*gemma-4-31B*|*gemma-4-E2B*|*gemma-4-e2b*|*Muse-Glimmer*) EXTRA_LMMS_ARGS+=(--gen_kwargs "max_new_tokens=$ANSWER_BUDGET") ;;
     esac
 fi
 

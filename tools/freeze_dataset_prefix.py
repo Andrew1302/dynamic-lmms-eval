@@ -7,6 +7,7 @@ what the standard arm saw. Rows keep their order, so a run's doc_id is the
 original sample index minus --start (0 for a prefix).
 
 usage: python tools/freeze_dataset_prefix.py <src_dataset_dir> <out_dir> --n 100 --chunk-size 200 [--start 100]
+       python tools/freeze_dataset_prefix.py <src_dataset_dir> <out_dir> --all --chunk-size 200   (every row, e.g. a size sweep)
 """
 
 import argparse
@@ -28,17 +29,21 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("src")
     p.add_argument("out")
-    p.add_argument("--n", type=int, required=True)
+    p.add_argument("--n", type=int)
+    p.add_argument("--all", action="store_true", help="keep every row (size sweeps number ids across subtasks)")
     p.add_argument("--chunk-size", type=int, required=True)
     p.add_argument("--start", type=int, default=0)
     args = p.parse_args()
 
     src = load_from_disk(args.src)["test"]
-    keep = [i for i, rid in enumerate(src["id"]) if args.start <= int(rid.rsplit("_", 1)[1]) < args.start + args.n]
+    if args.all == (args.n is not None):
+        raise SystemExit("give exactly one of --n and --all")
+    keep = range(len(src)) if args.all else [
+        i for i, rid in enumerate(src["id"]) if args.start <= int(rid.rsplit("_", 1)[1]) < args.start + args.n]
     sub = src.select(keep)
 
     per_subtask = Counter(rid.rsplit("_", 1)[0] for rid in sub["id"])
-    if set(per_subtask.values()) != {args.n}:
+    if not args.all and set(per_subtask.values()) != {args.n}:
         raise SystemExit(f"expected {args.n} rows per subtask, got {dict(per_subtask)}")
 
     out = Path(args.out)

@@ -129,6 +129,13 @@ SPECS: list[tuple[re.Pattern, str, str]] = [
 
 SCRATCH_RE = re.compile(r"smoke|promptexp|fp8think|v1ab|gemmatok")
 
+# A `<job>__terse` rerun (make_gemma_terse_jobs.py) files under 36_gemma_terse with leaf
+# `<original campaign>__<original leaf>`, so each replaces exactly one source leaf. A cell whose
+# coloring came from another dataset than its other tasks gets a second, coloring-only rerun,
+# `<job>__tersecol`, filed into the same leaf.
+TERSE_RE = re.compile(r"__terse(?:col)?$")
+TERSE_CAMPAIGN = "36_gemma_terse"
+
 TASK_FOLDER = {
     "directed_connectivity": "connectivity",
     "shortest_path": "shortest_path",
@@ -175,6 +182,7 @@ CAMPAIGN_DESC = {
     "32_color500_4b": "Final-paper node-colour ablation (14), 4B panel, standard settings. *_cs / *_connorig = instances 100-499 (doc_id - 100), new originals + frozen disguise images; *_maze3x = connectivity disguise of all 500 at 3x (colour does not change it).",
     "33_thinkadj500_4b": "Final-paper thinking x adjacency-list ablation (16), 4B panel, thinking-ablation settings, both arms; parts as in 30.",
     "34_adjpts500_4b": "Final-paper adjacency list + question endpoints (rebuttal P1), 4B panel, both arms, disguise only: *_maze3x = connectivity, all 500 at 3x; *_spfrom100 = shortest path 100-499 (doc_id - 100); *_spfirst100 = shortest path 0-99 (InternVL, Gemma; Qwen's is 22_abl_adjpoints).",
+    "36_gemma_terse": "Gemma-4-E2B no-think reruns with the terse-answer directive and a 1024-token budget (as Qwen3.5, Gemma-4-31B and Muse already had): its shortest-path worked solutions hit the 64-token cap before any number. One leaf per replaced source leaf, named <original campaign>__<original leaf>, on the same inputs.",
     "35_sweep3x_4b": "Final-paper size sweeps (11), 4B panel: connectivity disguise at 3x, 100 per sweep value, paper sweep instances.",
     "25_think500_large": "Final-paper thinking arm for the ~30B panel, instances 100-499 of the frozen 10_standard datasets (doc_id = sample index - 100); with 21_abl_think_large (0-99) it makes n=500. Connectivity original only; its disguise waits on the maze-resolution decision.",
     "21_abl_think_large": "Rebuttal: thinking arm for the ~30B panel on the same instances as 15_abl_think (first 100/task of the frozen 10_standard datasets). The no-think arm is the matching rows (doc_id < 100) of 19_standard_large.",
@@ -212,6 +220,9 @@ def match_job(job_name: str):
     ``job_name`` may include or omit the ``graph_bench_`` prefix.
     """
     bare = job_name[len("graph_bench_"):] if job_name.startswith("graph_bench_") else job_name
+    if TERSE_RE.search(bare):
+        m = match_job(TERSE_RE.sub("", bare))
+        return (TERSE_CAMPAIGN, f"{m[0]}__{m[1]}", m[2]) if m else None
     if SCRATCH_RE.search(bare):
         return None
     for rx, campaign, tmpl in SPECS:
@@ -261,6 +272,9 @@ def classify(job_dir: Path) -> JobPlan | None:
     if not name.startswith("graph_bench_"):
         return None
     bare = name[len("graph_bench_"):]
+    if TERSE_RE.search(bare):
+        m = match_job(name)
+        return JobPlan(job_dir, bare, *m) if m else JobPlan(job_dir, bare, "", "", {}, scratch_reason="UNMATCHED")
     if SCRATCH_RE.search(bare):
         return JobPlan(job_dir, bare, "", "", {}, scratch_reason="smoke/experimental")
     for rx, campaign, tmpl in SPECS:
