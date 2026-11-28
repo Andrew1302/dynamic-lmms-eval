@@ -38,59 +38,133 @@ _NO_PATTERNS = {"no", "n", "false", "f"}
 # correct answer 0 — 66 connectivity think-arm answers in the thinkadj n=100
 # run alone. Strip the cue before token rules.
 _ANSWER_PREFIX_RE = re.compile(r"^\s*(?:a|answer|final answer)\s*[:\-]\s*", re.IGNORECASE)
+# "YesA: No" (InternVL) glues the answer to the echoed cue.
+_GLUED_CUE_RE = re.compile(r"^(\W*)(yes|no)(?=A\s*:)", re.IGNORECASE)
+
+# Template text models write into their answers (InternVL3.5-38B: "<|answer|>\n3\n<|answer|>",
+# "[answer]..[/answer]", stray </think>/<think>; code fences) holds no answer: such lines are
+# skipped when the last line is read.
+_MARKER_LINE_RE = re.compile(r"^\s*(?:</?think>|<\|answer\|>|\[/?answer\]|'''\w*|```\w*)\s*$", re.IGNORECASE)
+# A line holding only an integer ("4", "**4**", "$4$", "\boxed{4}").
+_BARE_INT_LINE_RE = re.compile(r"^[\s*_`\"'>#$\\(\[]*(?:\\boxed\s*\{\s*)?(-?\d+)\s*\}?[\s*_`\"'.!$\\)\]]*$")
 
 # Verbose worked solutions bury the answer mid-prose where neither first- nor
 # last-integer is reliable (node ids, color-class listings, edge weights all
 # emit integers). An explicit final-answer statement ("the chromatic number
 # is 4", "answer: 14", "\boxed{3}") is; take the LAST such statement — the
-# model's standing claim. The copula (is|=|:|{) is required so question echoes
-# ("path total from vertex 0") don't match. Benchmarked on all thinkadj
-# jsonls: coloring +160/-20 vs first-int, shortest_path ±2, connectivity
-# +66/-0 (with the prefix strip + unique-word fallback below).
+# model's standing claim. The copula (is|=|:) is required so question echoes
+# ("path total from vertex 0") don't match; "{" counts only after "boxed", so a
+# LaTeX subscript ("odd cycle $C_{2k+1}$") is not read as an answer.
 _FINAL_STMT_RE = re.compile(
     r"(?:final answer|answer|chromatic number(?: of the graph)?"
     r"|minimum number of colors(?: needed| required)?"
-    r"|\bchi\b(?:\(g\))?|boxed"
+    r"|\bchi\b(?:\(g\))?"
     r"|minimum total driving time|minimum[- ]weight path total)"
-    r"[^.\d\n]{0,20}?(?:is|=|:|\{)\s*\**\s*(-?\d+)",
+    r"[^.\d\n]{0,20}?(?:\bis(?![a-z])|=|:)\s*\**\s*(-?\d+)"
+    r"|boxed\s*\{\s*(?:\\text\s*\{\s*)?(-?\d+)\s*\}",
     re.IGNORECASE,
 )
+# The model's own answer line, "A: 3" (InternVL), is a final statement too.
+_A_LINE_RE = re.compile(r"(?m)^[ \t*_>#-]*A[*_]*\s*:[ \t*_]*(?:\\boxed\{)?\s*(-?\d+)")
+# "is 3 + 6 = 9": the statement's value is the result, not the first operand.
+_ARITH_TAIL_RE = re.compile(r"(?:\s*\+\s*\d+)+\s*=\s*\**\s*(-?\d+)")
 
 
-def _normalize(prediction: str, task: str) -> str:
-    pred = _ANSWER_PREFIX_RE.sub("", (prediction or "").strip())
+# The yes/no counterpart of _FINAL_STMT_RE: worked solutions end in "A: No", "the answer
+# is **Yes**" or "\boxed{No}"; take the LAST one. A bare "A" needs its colon so prose such
+# as "a no-entry arrow" can't match.
+_YESNO_STMT_RE = re.compile(
+    r"(?:\b(?:final answer|answer)\b[*_]*(?:\s+is)?[*_]*\s*[:\-]?|\bA[*_]*\s*[:\-]|\\boxed\{\s*(?:\\text\{)?)"
+    r"\s*[*_`\"']*\s*(yes|no)\b",
+    re.IGNORECASE,
+)
+# ...or a last line holding only the answer ("**No**").
+_YESNO_LAST_LINE_RE = re.compile(r"^[\s*_`\"'>#-]*(yes|no)[\s*_`\"'.!]*$", re.IGNORECASE)
+
+
+def _statement_values(pred: str) -> list[tuple[int, str]]:
+    """(position, value) of every explicit final-answer statement for an integer task."""
+    out = []
+    for m in _FINAL_STMT_RE.finditer(pred):
+        g = 1 if m.group(1) is not None else 2
+        # "To determine the chromatic number:\n\n1. **Check ..." is a list item, not an answer.
+        if g == 1 and "\n" in pred[m.start():m.start(1)] and re.match(r"[.)][ \t]*[^\s\d]", pred[m.end(1):m.end(1) + 4]):
+            continue
+        tail = _ARITH_TAIL_RE.match(pred, m.end(g))
+        out.append((m.start(), tail.group(1) if tail else m.group(g)))
+    for m in _A_LINE_RE.finditer(pred):
+        tail = _ARITH_TAIL_RE.match(pred, m.end(1))
+        out.append((m.start(), tail.group(1) if tail else m.group(1)))
+    return sorted(out)
+
+
+def _extract(prediction: str, task: str) -> tuple[str, str]:
+    """(normalized answer, the rule that found it). The rule names feed the answer audit
+    (tools/postprocess/audit_answer_extraction.py) and the cut-off policy of the final tables."""
+    pred = _ANSWER_PREFIX_RE.sub("", _GLUED_CUE_RE.sub(r"\1\2 ", (prediction or "").strip()))
+    if not pred:
+        return "", "empty"
+    lines = [line for line in pred.splitlines() if line.strip()]
+    content = [line for line in lines if not _MARKER_LINE_RE.match(line)]
 
     if task in _YESNO_TASKS:
         first = pred.lower().split()
         token = re.sub(r"[^a-z]", "", first[0]) if first else ""
         if token in _YES_PATTERNS:
-            return "yes"
+            return "yes", "first_token"
         if token in _NO_PATTERNS:
-            return "no"
+            return "no", "first_token"
         # Short answers whose first token is noise ("*? No.") but that contain
         # exactly one yes/no word are unambiguous. Length-capped so long
         # reasoning prose can't flip on an incidental "yes".
         if len(pred) <= 120:
             words = set(re.findall(r"\b(yes|no)\b", pred.lower()))
             if len(words) == 1:
-                return words.pop()
-        return token
+                return words.pop(), "short_unique_word"
+        stmts = list(_YESNO_STMT_RE.finditer(pred))
+        if stmts:
+            return stmts[-1].group(1).lower(), "final_statement"
+        last = _YESNO_LAST_LINE_RE.match(content[-1]) if content else None
+        if last:
+            return last.group(1).lower(), "last_line"
+        return token, "unparsed"
 
     if task in _INTEGER_TASKS:
         ints = re.findall(r"-?\d+", pred)
         if not ints:
-            return pred.lower()
+            return pred.lower(), "no_integer"
         if len(ints) == 1:
-            return ints[0]
-        stmts = list(_FINAL_STMT_RE.finditer(pred))
+            return ints[0], "single_integer"
+        # An answer standing alone on the closing line, after a blank line, is the model's answer
+        # even when the reasoning above it states lemmas ("an odd cycle is 3"). A run of bare
+        # integers, or a leaked </think>, is a degenerate tail and gets no such priority.
+        raw = pred.splitlines()
+        closing = _BARE_INT_LINE_RE.match(raw[-1])
+        if closing and len(raw) >= 3 and not raw[-2].strip() and "</think>" not in pred:
+            if not _BARE_INT_LINE_RE.match([line for line in raw[:-1] if line.strip()][-1]):
+                return closing.group(1), "closing_answer_line"
+        stmts = _statement_values(pred)
         if stmts:
-            return stmts[-1].group(1)
-        last_line_ints = re.findall(r"-?\d+", pred.strip().splitlines()[-1])
-        if len(last_line_ints) == 1:
-            return last_line_ints[0]
-        return ints[-1] if task in _LAST_INT_TASKS else ints[0]
+            return stmts[-1][1], "final_statement"
+        if content:
+            if _MARKER_LINE_RE.match(lines[-1]):
+                bare = _BARE_INT_LINE_RE.match(content[-1])
+                if bare:
+                    return bare.group(1), "last_line"
+            else:
+                last_line_ints = re.findall(r"-?\d+", content[-1])
+                if len(last_line_ints) == 1:
+                    return last_line_ints[0], "last_line"
+            first_line = _BARE_INT_LINE_RE.match(content[0])
+            if first_line:
+                return first_line.group(1), "first_line"
+        return (ints[-1], "fallback_last_integer") if task in _LAST_INT_TASKS else (ints[0], "fallback_first_integer")
 
-    return pred.lower()
+    return pred.lower(), "other_task"
+
+
+def _normalize(prediction: str, task: str) -> str:
+    return _extract(prediction, task)[0]
 
 
 def _normalize_answer(answer: str, task: str) -> str:
