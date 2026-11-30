@@ -1,6 +1,6 @@
 """Final-paper coverage check over final_cells: every cell holds instances 0-499 exactly, every
-sweep 100 rows per value, and every row sits on its frozen 10_standard instance (answer, node and
-edge count).
+sweep 100 rows per value, every row sits on its frozen 10_standard instance (answer, node and
+edge count), and no generation shows the engine-corruption signatures of generation_integrity.
 usage: python tools/postprocess/check_final_coverage.py
 """
 from __future__ import annotations
@@ -12,6 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from final_cells import N_INSTANCES, ND, SMALL, SWEEP_AXES, TS5, cells, load_cell, read_leaf, sweep_sources
+from generation_integrity import flags
 
 _parse = lambda x: ast.literal_eval(x) if isinstance(x, str) else x
 _STD: dict = {}
@@ -43,14 +44,22 @@ def main() -> int:
         if bad:
             print(f"INSTANCE {c.experiment} {c.model} {c.arm} {c.ts} {c.difficulty}: {bad} rows differ")
             problems += 1
+        corrupted = sorted(i for i, r in rows.items() if flags(r, c.task))
+        if corrupted:
+            print(f"CORRUPTED {c.experiment} {c.model} {c.arm} {c.ts} {c.difficulty}: {len(corrupted)} rows, e.g. {corrupted[:5]}")
+            problems += 1
         per[c.experiment] += 1
     for m in SMALL:
         for axis, n in SWEEP_AXES.items():
             for ts in TS5 + [ND]:
                 campaign, leaf = sweep_sources(m, axis, ts)
-                k = len(read_leaf(campaign, ts, leaf))
-                if k != n:
-                    print(f"SWEEP {m} {axis} {ts}: {k} rows, expected {n}")
+                rows = read_leaf(campaign, ts, leaf)
+                if len(rows) != n:
+                    print(f"SWEEP {m} {axis} {ts}: {len(rows)} rows, expected {n}")
+                    problems += 1
+                corrupted = [r["doc_id"] for r in rows if flags(r, ts.split("/")[0])]
+                if corrupted:
+                    print(f"CORRUPTED sweep {m} {axis} {ts}: {len(corrupted)} rows")
                     problems += 1
                 per["sweep"] += 1
     print(dict(per))

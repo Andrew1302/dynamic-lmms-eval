@@ -35,10 +35,21 @@ GEMMA_TERSE = True
 TERSE_CAMPAIGN = "36_gemma_terse"
 
 
-def _terse(model: str, arm: str, sources: tuple) -> tuple:
-    if not (GEMMA_TERSE and model == "gemma" and arm != "think"):
-        return sources
-    return tuple((TERSE_CAMPAIGN, f"{camp}__{leaf}", off) for camp, leaf, off in sources)
+# Qwen3.5-27B's thinking cells read their 37_qwen27b_think_tp reruns (TP=2) wherever the source
+# job ran under PP=2 with preemption; connectivity original (25, almost no preemption) stays.
+QWEN27B_TP = True
+TP_CAMPAIGN = "37_qwen27b_think_tp"
+_TP_SOURCES = {"21_abl_think_large", "26_maze3x_large"}
+
+
+def _terse(model: str, arm: str, sources: tuple, ts: str = "") -> tuple:
+    if GEMMA_TERSE and model == "gemma" and arm != "think":
+        return tuple((TERSE_CAMPAIGN, f"{camp}__{leaf}", off) for camp, leaf, off in sources)
+    if QWEN27B_TP and model == "qwen27b" and arm == "think":
+        return tuple((TP_CAMPAIGN, f"{camp}__{leaf}", off)
+                     if camp in _TP_SOURCES or (camp == "25_think500_large" and ts != NO) else (camp, leaf, off)
+                     for camp, leaf, off in sources)
+    return sources
 
 CO, CD = "coloring/original", "coloring/disguise"
 NO, ND = "connectivity/original", "connectivity/disguise"
@@ -80,7 +91,7 @@ def cells() -> list[Cell]:
     out: list[Cell] = []
 
     def add(e, m, a, ts, d, *src):
-        out.append(Cell(e, m, a, ts, d, _terse(m, a, tuple(src))))
+        out.append(Cell(e, m, a, ts, d, _terse(m, a, tuple(src), ts)))
 
     for d in DIFFS:
         for m in SMALL:

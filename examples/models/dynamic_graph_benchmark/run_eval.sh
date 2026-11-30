@@ -265,12 +265,19 @@ VLLM_PREFILL_ARG=",max_num_batched_tokens=32768"
 [ "$THINKING" = "1" ] && VLLM_PREFILL_ARG=""
 VLLM_SPLIT_ARG=""
 case "$MODEL_PRETRAINED" in
-    *Qwen3.5-27B*|*Muse-Glimmer*) VLLM_SPLIT_ARG=",pipeline_parallel_size=2${VLLM_PREFILL_ARG}" ;;
+    # Qwen3.5-27B runs TP=2: under PP=2, vllm 0.19.1 corrupted its preempted image prompts
+    # (thinking arm; see VLLM_SPLIT_OVERRIDE below). Muse runs vllm 0.32 and was clean under PP.
+    *Qwen3.5-27B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2${VLLM_PREFILL_ARG}" ;;
+    *Muse-Glimmer*) VLLM_SPLIT_ARG=",pipeline_parallel_size=2${VLLM_PREFILL_ARG}" ;;
     *gemma-4-31B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2${VLLM_PREFILL_ARG}" ;;
     # Under PP vllm replicates the 6B bf16 InternViT (~11 GB) on every stage,
     # which no longer fits; TP shards it across the cards.
     *InternVL3_5-38B*) VLLM_SPLIT_ARG=",tensor_parallel_size=2" ;;
 esac
+# Qwen3.5-27B's thinking arm under PP=2 corrupted generations of image prompts that were
+# preempted and recomputed (garbage "!!!!" runs, answers to another request's image); TP=2
+# does not split the hybrid model's state across stages. A conf picks the split here.
+[ -n "${VLLM_SPLIT_OVERRIDE:-}" ] && VLLM_SPLIT_ARG=",${VLLM_SPLIT_OVERRIDE}"
 if [ -n "$VLLM_SPLIT_ARG" ]; then
     VLLM_GPU_UTIL=0.90
     VLLM_MAX_NUM_SEQS=128
